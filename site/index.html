@@ -19,9 +19,9 @@
   <main>
     <img src="assets/roshi-server-manager-mcp-header.png" alt="Roshi's Server Manager MCP Sanctuary Banner" style="width:100%;height:auto;border-radius:16px;border:1px solid var(--border);object-fit:contain;display:block;" />
     <section class="hero">
-      <span class="pill">Hermes · OpenClaw · VS Code / Copilot · Antigravity · Codex · Claude Code · Windows · macOS · Linux</span>
-      <h1>Local Server Manager, Hostname Router &amp; Keisaku Guardian</h1>
-      <p>Register servers with Zen-Cyber avatars &amp; blurbs, discover every open port (<code>local_only</code> / <code>intranet</code> / <code>exposed_internet</code>), route <code>roshi.&lt;service&gt;.local</code> hostnames, inspect live local vs internet traffic, and strike threats with Roshi's Keisaku.</p>
+      <span class="pill">v0.2.2 · Hermes · OpenClaw · VS Code / Copilot · Antigravity · Codex · Claude Code · Windows · macOS · Linux</span>
+      <h1>Local Server Manager, Hostname Router, TWiN's Bridge Hub &amp; Keisaku Guardian</h1>
+      <p>Register servers with Zen-Cyber avatars &amp; blurbs, discover every open port (<code>local_only</code> / <code>intranet</code> / <code>exposed_internet</code>), route <code>https://roshi.&lt;service&gt;.local/</code> with zero-restart Dynamic SNI, serve LAN <code>/trust</code> CA certs &amp; single-label mDNS, coordinate multi-profile TWiN's Bridge sessions, and strike threats with Roshi's Keisaku.</p>
       <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:4px;">
         <a class="pill" style="text-decoration:none;" href="https://github.com/RIAEvangelist/roshi-server-manager-mcp" target="_blank" rel="noreferrer">GitHub Repository &#8599;</a>
         <a class="pill" style="text-decoration:none;border-color:var(--accent);color:var(--accent);background:rgba(56,189,248,0.12);" href="https://github.com/RIAEvangelist/roshi-server-manager-mcp/releases" target="_blank" rel="noreferrer">GitHub Releases &#8599;</a>
@@ -40,8 +40,9 @@
     <section class="grid">
       <article class="card"><h2>Server Cards &amp; Port Control</h2><p>14 generated Zen-Cyber preset avatars + custom upload/URL, start/stop/restart, health probes, log tailing, and collision-free port allocation.</p></article>
       <article class="card"><h2>Real Exposure Discovery</h2><p>Classifies loopback vs LAN vs public internet exposure via NICs, UPnP IGD router port forwards, tunnels (<code>cloudflared</code>, <code>ngrok</code>, <code>tailscale funnel</code>, <code>ssh -R</code>), and OS firewalls.</p></article>
-      <article class="card"><h2>roshi.*.local Hostnames</h2><p>Built-in Host-header reverse proxy, OS hosts-file sync, and zero-admin <code>*.localhost</code> aliases for every Roshi MCP and local app.</p></article>
-      <article class="card"><h2>Roshi's Keisaku Watch</h2><p>Coalesced, escalating behavioral alerts with standalone desktop popups, OS toasts, Roshi Speech MCP audio, forensic snapshots, and Strike / Pass / Trust controls.</p></article>
+      <article class="card"><h2>Dynamic SNI, mDNS &amp; /trust CA</h2><p>Zero-restart Port-443 SNI hot-reload, single-label RFC 6762 mDNS (<code>&lt;machine&gt;-roshi-&lt;svc&gt;.local</code>), LAN-only <code>/trust</code> one-tap iOS <code>.mobileconfig</code> &amp; <code>.crt</code> bootstrap, on-demand socket-activation auto-wake, and strict <code>404</code> on unknown <code>.local</code> hosts.</p></article>
+      <article class="card"><h2>TWiN's Bridge Multi-Profile Hub</h2><p>Single-instance daemon guard, live SSE stream liveness tracking (<code>active_streams</code> &amp; <code>NO_SSE_STREAM</code> fail-fast), multi-profile extension discovery, and zero-prompt browser cold-wake across Chrome, Edge, Brave, and Firefox.</p></article>
+      <article class="card"><h2>Roshi's Keisaku Watch</h2><p>Coalesced, escalating behavioral alerts with 1-click Master On/Off toggle, standalone desktop popups, OS toasts, Roshi Speech MCP audio, forensic snapshots, and Strike / Pass / Trust controls.</p></article>
     </section>
     <section class="card">
       <h2>Quick Start</h2>
