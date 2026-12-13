@@ -27,7 +27,11 @@ from typing import Any, Callable
 
 
 class TwinBridgeUnavailableError(RuntimeError):
-    """Raised when TWiN's Bridge cannot serve the request (not installed, paused, or offline)."""
+    """Raised when TWiN's Bridge cannot serve the request (not installed or Server Manager offline)."""
+
+
+class TwinBridgeInstalledButUnavailableError(PermissionError):
+    """Raised when TWiN's Bridge IS installed for the target profile, so callers must NOT silently fall back to CDP remote-debugging prompts."""
 
 
 def _get_shared_dir() -> Path:
@@ -152,10 +156,18 @@ def _match_session(
     browser_id: str | None = None,
     profile_directory: str | None = None,
     account_hint: str | None = None,
+    require_sse: bool = True,
 ) -> dict[str, Any] | None:
     active = [s for s in (sessions or []) if not s.get("paused")]
     if not active:
         return None
+    if require_sse:
+        streamed = [s for s in active if s.get("sse_connected", True)]
+        if streamed:
+            active = streamed
+        elif any("sse_connected" in s for s in active):
+            # Server Manager explicitly reported sse_connected=False on every active session
+            return None
     bid = (browser_id or "").strip().lower()
     pdir = (profile_directory or "").strip().lower()
     hint = (account_hint or "").strip().lower()
@@ -168,19 +180,50 @@ def _match_session(
         for s in active:
             if str(s.get("profile_directory") or "").lower() == pdir:
                 return s
+        # Caller explicitly targeted a specific profile; only fall back to a session with unknown/blank profile
+        unknown_prof = [
+            s for s in active
+            if not str(s.get("profile_directory") or "").strip()
+            and (not bid or str(s.get("browser") or "").lower() == bid)
+        ]
+        return unknown_prof[0] if unknown_prof else None
     if hint and "@" in hint:
         for s in active:
             if str(s.get("profile_email") or "").strip().lower() == hint:
                 return s
     if bid:
         same_browser = [s for s in active if str(s.get("browser") or "").lower() == bid]
-        if len(same_browser) == 1:
-            return same_browser[0]
         if same_browser:
             return same_browser[0]
-    if len(active) == 1:
-        return active[0]
+        return None
     return active[0]
+
+
+def _is_target_bridge_installed(
+    st: dict[str, Any],
+    *,
+    browser_id: str | None = None,
+    profile_directory: str | None = None,
+) -> bool:
+    if not isinstance(st, dict) or not st.get("server_manager_online"):
+        return False
+    if "target_profile_extension_installed" in st:
+        return bool(st.get("target_profile_extension_installed"))
+    if profile_directory:
+        pdir_low = profile_directory.strip().lower()
+        bid_low = (browser_id or "").strip().lower()
+        exts = list(st.get("extension_installed_profiles") or st.get("discovered_extensions") or [])
+        if exts:
+            return any(
+                (not bid_low or str(e.get("browser") or "").lower() == bid_low)
+                and str(e.get("profile_directory") or "").lower() == pdir_low
+                for e in exts
+            )
+    return bool(st.get("extension_installed"))
+
+
+def _cdp_fallback_forced_by_env() -> bool:
+    return (os.environ.get("ROSHI_ALLOW_CDP_FALLBACK") or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def ensure_twin_bridge_session(
@@ -190,10 +233,17 @@ def ensure_twin_bridge_session(
     profile_directory: str | None = None,
     account_hint: str | None = None,
     mcp_id: str = "",
-    wait_seconds: float = 8.0,
+    wait_seconds: float = 20.0,
     wake_if_closed: bool = True,
+    raise_if_installed: bool = False,
 ) -> dict[str, Any] | None:
-    """Return a ready TWiN's Bridge session dict, waking the resolved browser profile if closed."""
+    """Return a ready TWiN's Bridge session dict, waking the resolved browser profile if closed.
+
+    When `raise_if_installed=True` (and `ROSHI_ALLOW_CDP_FALLBACK` is not set), raises
+    `TwinBridgeInstalledButUnavailableError` instead of returning `None` whenever TWiN's Bridge
+    IS installed for the target profile — preventing callers from silently falling back to
+    Chrome's interactive `"Allow remote debugging?"` CDP prompt while the user is away.
+    """
     st = get_twin_bridge_status(
         browser_id=browser_id,
         profile_directory=profile_directory,
@@ -203,33 +253,70 @@ def ensure_twin_bridge_session(
     if not st.get("server_manager_online"):
         return None
 
+    eff_pdir = profile_directory or st.get("target_profile_directory") or None
+    eff_bid = browser_id or st.get("target_browser") or None
     sessions = list(st.get("sessions") or [])
     matched = _match_session(
         sessions,
-        browser_id=browser_id,
-        profile_directory=profile_directory,
+        browser_id=eff_bid,
+        profile_directory=eff_pdir,
         account_hint=account_hint,
     )
     if matched is not None:
         return matched
 
+    target_installed = _is_target_bridge_installed(st, browser_id=eff_bid, profile_directory=eff_pdir)
+    strict = bool(raise_if_installed and target_installed and not _cdp_fallback_forced_by_env())
+
     # If all matching sessions are paused, respect user pause without spawning windows!
     if sessions and all(s.get("paused") for s in sessions):
+        if strict:
+            raise TwinBridgeInstalledButUnavailableError(
+                "TWiN's Bridge is currently paused in your browser toolbar popup. "
+                "Resume TWiN's Bridge to continue (not falling back to Chrome remote debugging)."
+            )
         return None
 
-    # Only wake a closed browser if TWiN's Bridge extension is actually installed
-    if not wake_if_closed or not st.get("extension_installed"):
+    # Only wake a closed browser if TWiN's Bridge extension is actually installed for this target
+    if not wake_if_closed or not target_installed:
         return None
 
     clean_url = (target_url or "").strip()
     if not clean_url or clean_url.lower() == "about:blank":
         return None
 
+    # If a session exists with sse_connected=False, give its native host up to 3s to attach SSE before launching a new window
+    has_reconnecting_session = _match_session(
+        sessions,
+        browser_id=eff_bid,
+        profile_directory=eff_pdir,
+        account_hint=account_hint,
+        require_sse=False,
+    ) is not None
+    if has_reconnecting_session:
+        reconnect_deadline = time.monotonic() + 3.0
+        while time.monotonic() < reconnect_deadline:
+            time.sleep(0.25)
+            st = get_twin_bridge_status(
+                browser_id=eff_bid,
+                profile_directory=eff_pdir,
+                account_hint=account_hint,
+                mcp_id=mcp_id,
+            )
+            matched = _match_session(
+                list(st.get("sessions") or []),
+                browser_id=eff_bid,
+                profile_directory=eff_pdir,
+                account_hint=account_hint,
+            )
+            if matched is not None:
+                return matched
+
     port, _token = _load_bridge_auth()
     open_payload = {
         "url": clean_url,
-        "browser": browser_id,
-        "profile_directory": profile_directory,
+        "browser": eff_bid,
+        "profile_directory": eff_pdir,
         "account_hint": account_hint,
         "mcp_id": mcp_id,
     }
@@ -239,31 +326,54 @@ def ensure_twin_bridge_session(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    launched = False
     try:
         with _loopback_opener().open(req, timeout=4.0) as resp:
             opened = json.loads(resp.read().decode("utf-8"))
-            if not isinstance(opened, dict) or not opened.get("launched"):
-                return None
+            launched = bool(isinstance(opened, dict) and opened.get("launched"))
     except Exception:
+        launched = False
+
+    if not launched:
+        if strict:
+            raise TwinBridgeInstalledButUnavailableError(
+                f"TWiN's Bridge is installed for {eff_bid or 'chrome'} ({eff_pdir or 'Default'}), "
+                "but Server Manager could not launch the browser window. Refusing to fall back to CDP remote debugging."
+            )
         return None
 
     deadline = time.monotonic() + max(2.0, float(wait_seconds))
     while time.monotonic() < deadline:
         st = get_twin_bridge_status(
-            browser_id=browser_id,
-            profile_directory=profile_directory,
+            browser_id=eff_bid,
+            profile_directory=eff_pdir,
             account_hint=account_hint,
             mcp_id=mcp_id,
         )
+        cur_sessions = list(st.get("sessions") or [])
+        if cur_sessions and all(s.get("paused") for s in cur_sessions):
+            if strict:
+                raise TwinBridgeInstalledButUnavailableError(
+                    "TWiN's Bridge is paused in your browser toolbar popup. Resume it to continue."
+                )
+            return None
         matched = _match_session(
-            list(st.get("sessions") or []),
-            browser_id=browser_id,
-            profile_directory=profile_directory,
+            cur_sessions,
+            browser_id=eff_bid,
+            profile_directory=eff_pdir,
             account_hint=account_hint,
         )
         if matched is not None:
             return matched
         time.sleep(0.25)
+
+    if strict:
+        raise TwinBridgeInstalledButUnavailableError(
+            f"TWiN's Bridge is installed for {eff_bid or 'chrome'} ({eff_pdir or 'Default'}), "
+            f"so this MCP did NOT fall back to Chrome's 'Allow remote debugging?' prompt. "
+            f"Chrome was launched, but TWiN's Bridge did not connect within {wait_seconds:.0f}s — "
+            "check that the TWiN's Bridge extension is enabled and connected to Roshi Server Manager."
+        )
     return None
 
 
@@ -291,6 +401,7 @@ class TwinBridgeClient:
         params: dict[str, Any] | None = None,
         *,
         timeout: float = 45.0,
+        _retry_reconnect: bool = True,
     ) -> Any:
         port, token = _load_bridge_auth()
         if not token:
@@ -329,7 +440,26 @@ class TwinBridgeClient:
             except Exception:
                 msg = raw or str(exc)
                 code = ""
-            if exc.code in (404, 409, 503) or code in ("NO_SESSION", "BRIDGE_PAUSED"):
+            if code == "BRIDGE_PAUSED":
+                raise TwinBridgeInstalledButUnavailableError(msg) from exc
+            if _retry_reconnect and action != "ping" and (
+                exc.code in (404, 503) or code in ("NO_SESSION", "NO_SSE_STREAM")
+            ):
+                # Session may have rotated after Chrome/SW wake — re-resolve once before failing
+                fresh = ensure_twin_bridge_session(
+                    "",
+                    browser_id=self.browser_id or None,
+                    profile_directory=self.profile_directory or None,
+                    account_hint=self.account_hint or None,
+                    mcp_id=self.mcp_id,
+                    wait_seconds=5.0,
+                    wake_if_closed=False,
+                    raise_if_installed=False,
+                )
+                if fresh is not None and fresh.get("session_id"):
+                    self.session_id = str(fresh["session_id"])
+                    return self.dispatch(action, params, timeout=timeout, _retry_reconnect=False)
+            if exc.code in (404, 409, 503) or code in ("NO_SESSION", "NO_SSE_STREAM", "BRIDGE_PAUSED"):
                 raise TwinBridgeUnavailableError(msg) from exc
             raise RuntimeError(msg) from exc
         except (urllib.error.URLError, OSError) as exc:
@@ -337,12 +467,23 @@ class TwinBridgeClient:
 
         if not isinstance(data, dict) or not data.get("ok"):
             err_msg = str((data or {}).get("error") or "TWiN's Bridge command failed.")
-            if (data or {}).get("error_code") in ("NO_SESSION", "BRIDGE_PAUSED"):
+            err_code = (data or {}).get("error_code")
+            if err_code == "BRIDGE_PAUSED":
+                raise TwinBridgeInstalledButUnavailableError(err_msg)
+            if err_code in ("NO_SESSION", "NO_SSE_STREAM"):
                 raise TwinBridgeUnavailableError(err_msg)
             raise RuntimeError(err_msg)
         if not self.session_id and data.get("session_id"):
             self.session_id = str(data["session_id"])
         return data.get("result")
+
+    def ping(self, *, timeout: float = 2.0) -> bool:
+        """Fast liveness check against the active TWiN's Bridge extension session."""
+        try:
+            self.dispatch("ping", {}, timeout=timeout)
+            return True
+        except Exception:
+            return False
 
     def get_cookies(
         self,
@@ -471,6 +612,10 @@ class TwinBridgeLocator:
     def first(self) -> "TwinBridgeLocator":
         return TwinBridgeLocator(self._page, self._selector, index=0)
 
+    @property
+    def last(self) -> "TwinBridgeLocator":
+        return TwinBridgeLocator(self._page, self._selector, index=-1)
+
     def nth(self, idx: int) -> "TwinBridgeLocator":
         return TwinBridgeLocator(self._page, self._selector, index=int(idx))
 
@@ -479,16 +624,31 @@ class TwinBridgeLocator:
         combined = f"{self._selector} {child_selector}".strip()
         return TwinBridgeLocator(self._page, combined, index=0)
 
-    def _query(self) -> dict[str, Any]:
+    def _query_raw(self, index: int = 0) -> dict[str, Any]:
         res = self._page.client.dispatch(
             "scripting.action",
             {
                 "tabId": self._page.tab_id,
                 "action": "query_selectors",
-                "args": {"selector": self._selector, "index": self._index},
+                "args": {"selector": self._selector, "index": index},
             },
         )
         return (res or {}).get("result") or {}
+
+    def _resolved_index(self) -> int:
+        if self._index >= 0:
+            return self._index
+        count = int(self._query_raw(0).get("count") or 0)
+        return max(0, count - 1)
+
+    def _query(self) -> dict[str, Any]:
+        if self._index >= 0:
+            return self._query_raw(self._index)
+        first = self._query_raw(0)
+        count = int(first.get("count") or 0)
+        if count <= 1:
+            return first
+        return self._query_raw(count - 1)
 
     def count(self) -> int:
         return int(self._query().get("count") or 0)
@@ -520,12 +680,13 @@ class TwinBridgeLocator:
     def click(self, timeout: float | None = None) -> None:
         if timeout:
             self.wait_for(state="visible", timeout=timeout)
+        idx = self._resolved_index()
         res = self._page.client.dispatch(
             "scripting.action",
             {
                 "tabId": self._page.tab_id,
                 "action": "dom_click",
-                "args": {"selector": self._selector, "index": self._index},
+                "args": {"selector": self._selector, "index": idx},
             },
         )
         out = (res or {}).get("result") or {}
@@ -535,12 +696,13 @@ class TwinBridgeLocator:
     def hover(self, timeout: float | None = None) -> None:
         if timeout:
             self.wait_for(state="visible", timeout=timeout)
+        idx = self._resolved_index()
         res = self._page.client.dispatch(
             "scripting.action",
             {
                 "tabId": self._page.tab_id,
                 "action": "dom_hover",
-                "args": {"selector": self._selector, "index": self._index},
+                "args": {"selector": self._selector, "index": idx},
             },
         )
         out = (res or {}).get("result") or {}
@@ -548,12 +710,13 @@ class TwinBridgeLocator:
             raise RuntimeError(out.get("error") or f"Failed to hover {self._selector!r}")
 
     def fill(self, value: str) -> None:
+        idx = self._resolved_index()
         res = self._page.client.dispatch(
             "scripting.action",
             {
                 "tabId": self._page.tab_id,
                 "action": "dom_fill",
-                "args": {"selector": self._selector, "index": self._index, "value": str(value)},
+                "args": {"selector": self._selector, "index": idx, "value": str(value)},
             },
         )
         out = (res or {}).get("result") or {}

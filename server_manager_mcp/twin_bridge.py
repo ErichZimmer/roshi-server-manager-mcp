@@ -108,7 +108,7 @@ def scan_installed_twin_bridge_extensions(
                     name = str(manifest.get("name") or "").strip()
                     epath = str(meta.get("path") or "").replace("\\", "/").lower()
                     if name == TARGET_EXTENSION_NAME or epath.endswith("twin-bridge/extension"):
-                        key = (browser_id, eid)
+                        key = (browser_id, pdir.name, eid)
                         if key in seen:
                             continue
                         seen.add(key)
@@ -605,6 +605,28 @@ class TwinBridgeHub:
                 "error": "TWiN's Bridge is currently paused by the user.",
             }
 
+        # Guard against dispatching into a heartbeat-only session with no live SSE command stream
+        if sess.active_streams <= 0:
+            wait_sse_deadline = time.monotonic() + min(3.0, max(0.5, float(timeout)))
+            while time.monotonic() < wait_sse_deadline:
+                with self._lock:
+                    cur = self._sessions.get(sess.session_id)
+                    if cur is not None and cur.active_streams > 0:
+                        sess = cur
+                        break
+                time.sleep(0.1)
+            if sess.active_streams <= 0:
+                self._record_activity(mcp_id, action, "no live SSE stream", ok=False)
+                return 503, {
+                    "ok": False,
+                    "session_id": sess.session_id,
+                    "error_code": "NO_SSE_STREAM",
+                    "error": (
+                        "TWiN's Bridge session has no active SSE command stream attached "
+                        "(native host may be reconnecting)."
+                    ),
+                }
+
         req_id = uuid.uuid4().hex
         pend = PendingCommand(request_id=req_id, session_id=sess.session_id)
         with self._lock:
@@ -712,8 +734,67 @@ class TwinBridgeHub:
             sessions = [s.safe_dict() for s in self._sessions.values()]
             recent = list(self._activity[:20])
         active_sessions = [s for s in sessions if not s.get("paused")]
+        sse_sessions = [s for s in active_sessions if s.get("sse_connected")]
         allowed_ids = list(self._auth.get("allowed_extension_ids") or [])
         ext_installed = bool(discovered_exts or allowed_ids or sessions)
+
+        # Resolve target browser & profile_directory so callers know whether TWiN's Bridge
+        # is specifically installed for the requested profile (not just globally on another profile).
+        target_browser = (browser or "").strip().lower()
+        target_pdir = (profile_directory or "").strip()
+        if not target_pdir and (account_hint or mcp_id):
+            try:
+                resolved_prof = resolve_profile_for_account(
+                    account_hint=account_hint,
+                    browser_id=target_browser or "chrome",
+                    mcp_id=mcp_id,
+                )
+                if resolved_prof.get("resolved") and resolved_prof.get("profile_directory"):
+                    target_pdir = str(resolved_prof["profile_directory"]).strip()
+                    if not target_browser and resolved_prof.get("browser"):
+                        target_browser = str(resolved_prof["browser"]).strip().lower()
+            except Exception:
+                pass
+
+        installed_profiles: list[dict[str, str]] = []
+        seen_prof: set[tuple[str, str]] = set()
+        for d in discovered_exts:
+            key = (str(d.get("browser") or "").lower(), str(d.get("profile_directory") or "").lower())
+            if key not in seen_prof:
+                seen_prof.add(key)
+                installed_profiles.append(
+                    {
+                        "browser": str(d.get("browser") or ""),
+                        "profile_directory": str(d.get("profile_directory") or ""),
+                        "extension_id": str(d.get("extension_id") or ""),
+                    }
+                )
+        for s in sessions:
+            key = (str(s.get("browser") or "").lower(), str(s.get("profile_directory") or "").lower())
+            if key[1] and key not in seen_prof:
+                seen_prof.add(key)
+                installed_profiles.append(
+                    {
+                        "browser": str(s.get("browser") or ""),
+                        "profile_directory": str(s.get("profile_directory") or ""),
+                        "extension_id": str(s.get("extension_id") or ""),
+                    }
+                )
+
+        if target_pdir:
+            tb_low = target_browser or "chrome"
+            tp_low = target_pdir.lower()
+            target_profile_ext_installed = any(
+                (not tb_low or p["browser"].lower() == tb_low) and p["profile_directory"].lower() == tp_low
+                for p in installed_profiles
+            )
+        elif target_browser:
+            target_profile_ext_installed = any(
+                p["browser"].lower() == target_browser for p in installed_profiles
+            ) or bool(allowed_ids and not discovered_exts)
+        else:
+            target_profile_ext_installed = ext_installed
+
         matched = None
         if browser or profile_directory or account_hint:
             ms = self.resolve_target_session(
@@ -728,7 +809,12 @@ class TwinBridgeHub:
             "server_manager_online": True,
             "host_name": NATIVE_HOST_NAME,
             "extension_installed": ext_installed,
+            "target_profile_extension_installed": target_profile_ext_installed,
+            "target_browser": target_browser or None,
+            "target_profile_directory": target_pdir or None,
+            "extension_installed_profiles": installed_profiles,
             "connected": bool(active_sessions),
+            "sse_connected_session_count": len(sse_sessions),
             "session_count": len(sessions),
             "active_session_count": len(active_sessions),
             "sessions": sessions,

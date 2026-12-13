@@ -1240,6 +1240,109 @@ def test_keisaku_master_toggle_config_daemon_api_and_ui(tmp_path: Path, monkeypa
     assert "/api/v1/keisaku/toggle" in DASHBOARD_HTML
 
 
+def test_twin_bridge_multi_profile_sse_guard_and_strict_no_cdp_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from server_manager_mcp.twin_bridge import TwinBridgeHub, scan_installed_twin_bridge_extensions
+    from server_manager_mcp import twin_bridge_client as tbc
+
+    # 1. Multi-profile extension scan returns BOTH Default and Profile 12 even with identical extension_id
+    fake_udir = tmp_path / "ChromeUserData"
+    ext_id = "baajggmkoofopnkkpfjhhlgdcbidddkd"
+    for pdir in ("Default", "Profile 12"):
+        p = fake_udir / pdir / "Preferences"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            json.dumps(
+                {
+                    "extensions": {
+                        "settings": {
+                            ext_id: {
+                                "manifest": {"name": "TWiN's Bridge"},
+                                "path": "/opt/twin-bridge/extension",
+                            }
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+    found = scan_installed_twin_bridge_extensions(user_data_dirs={"chrome": fake_udir})
+    assert {(d["browser"], d["profile_directory"], d["extension_id"]) for d in found} == {
+        ("chrome", "Default", ext_id),
+        ("chrome", "Profile 12", ext_id),
+    }
+
+    # 2. _match_session respects explicit profile_directory (never silently returns Profile 12 when Default requested)
+    sessions = [
+        {"session_id": "s12", "browser": "chrome", "profile_directory": "Profile 12", "paused": False, "sse_connected": True},
+        {"session_id": "sdef_dead", "browser": "chrome", "profile_directory": "Default", "paused": False, "sse_connected": False},
+    ]
+    assert tbc._match_session(sessions, browser_id="chrome", profile_directory="Default") is None
+    assert tbc._match_session(sessions, browser_id="chrome", profile_directory="Profile 12")["session_id"] == "s12"
+
+    # 3. Hub dispatch fails fast with 503 NO_SSE_STREAM when session has no active SSE reader
+    monkeypatch.setenv("TWIN_ROSHI_HOME", str(tmp_path / "twin_home"))
+    hub = TwinBridgeHub(daemon_port=8790)
+    hub.register_session(
+        {
+            "session_id": "ghost-1",
+            "extension_id": ext_id,
+            "browser": "chrome",
+            "profile_directory": "Default",
+        }
+    )
+    code, res = hub.dispatch_command("ping", {}, session_id="ghost-1", timeout=0.6)
+    assert code == 503
+    assert res["error_code"] == "NO_SSE_STREAM"
+
+    # 4. ensure_twin_bridge_session(raise_if_installed=True) raises TwinBridgeInstalledButUnavailableError
+    #    instead of returning None when Bridge IS installed on the target profile (blocking silent CDP prompts)
+    monkeypatch.setattr(
+        tbc,
+        "get_twin_bridge_status",
+        lambda **kw: {
+            "server_manager_online": True,
+            "extension_installed": True,
+            "target_profile_extension_installed": True,
+            "target_browser": "chrome",
+            "target_profile_directory": "Default",
+            "sessions": [{"session_id": "p1", "browser": "chrome", "profile_directory": "Default", "paused": True, "sse_connected": True}],
+        },
+    )
+    with pytest.raises(tbc.TwinBridgeInstalledButUnavailableError):
+        tbc.ensure_twin_bridge_session(
+            "https://chat.google.com/",
+            browser_id="chrome",
+            profile_directory="Default",
+            raise_if_installed=True,
+        )
+
+    # 5. When target_profile_extension_installed is False (another profile without Bridge), returns None cleanly
+    monkeypatch.setattr(
+        tbc,
+        "get_twin_bridge_status",
+        lambda **kw: {
+            "server_manager_online": True,
+            "extension_installed": True,
+            "target_profile_extension_installed": False,
+            "target_browser": "chrome",
+            "target_profile_directory": "Profile 7",
+            "sessions": [],
+        },
+    )
+    assert (
+        tbc.ensure_twin_bridge_session(
+            "https://chat.google.com/",
+            browser_id="chrome",
+            profile_directory="Profile 7",
+            raise_if_installed=True,
+        )
+        is None
+    )
+
+
+
 
 
 
