@@ -37,8 +37,8 @@ def main() -> int:
     p_setup.add_argument("--elevated-worker", action="store_true", help="Internal elevated worker entrypoint")
     p_setup.add_argument("--dry-run", action="store_true", help="Preview setup actions without modifying OS state")
 
-    p_https = sub.add_parser("https", help="Inspect, trust, or regenerate the Shared Roshi Local HTTPS CA & leaf cert")
-    p_https.add_argument("action", choices=["status", "trust", "regenerate"])
+    p_https = sub.add_parser("https", help="Inspect, trust, reconcile, or regenerate the Shared Roshi Local HTTPS CA & leaf cert")
+    p_https.add_argument("action", choices=["status", "trust", "reconcile", "regenerate", "trust-audit", "announce-mdns"])
     p_https.add_argument("--dry-run", action="store_true")
 
     p_hosts = sub.add_parser("hostnames", help="Inspect or sync canonical roshi.*.local entries to the OS hosts file")
@@ -113,6 +113,20 @@ def main() -> int:
         return 0
 
     if args.cmd == "https":
+        up, _ = is_daemon_running(cfg)
+        if up and args.action in ("status", "reconcile", "regenerate", "trust-audit", "announce-mdns"):
+            client = ServerManagerClient(cfg, auto_start=False)
+            if args.action == "status":
+                print(json.dumps(client.get("/api/v1/certs/status"), indent=2, default=str))
+            elif args.action == "reconcile":
+                print(json.dumps(client.post("/api/v1/certs/reconcile", {"force": False, "announce_mdns": True}), indent=2, default=str))
+            elif args.action == "regenerate":
+                print(json.dumps(client.post("/api/v1/tls/regenerate", {"announce_mdns": True}), indent=2, default=str))
+            elif args.action == "trust-audit":
+                print(json.dumps(client.get("/api/v1/certs/trust-audit"), indent=2, default=str))
+            elif args.action == "announce-mdns":
+                print(json.dumps(client.post("/api/v1/certs/mdns/announce", {}), indent=2, default=str))
+            return 0
         cfg.ensure_dirs()
         db = ServerManagerDB(cfg.db_path)
         routes = collect_hostname_routes(db, daemon_port=cfg.daemon_port, port_80_active=True)
@@ -121,8 +135,12 @@ def main() -> int:
             print(json.dumps(get_ca_trust_status(cfg), indent=2, default=str))
         elif args.action == "trust":
             print(json.dumps(install_ca_trust(cfg, hostnames, dry_run=args.dry_run), indent=2, default=str))
-        elif args.action == "regenerate":
-            print(json.dumps(ensure_roshi_tls_certs(cfg, hostnames, force_regenerate_leaf=True), indent=2, default=str))
+        elif args.action in ("regenerate", "reconcile"):
+            print(json.dumps(ensure_roshi_tls_certs(cfg, hostnames, force_regenerate_leaf=(args.action == "regenerate")), indent=2, default=str))
+        else:
+            from .tls import audit_trust_stores
+
+            print(json.dumps(audit_trust_stores(cfg), indent=2, default=str))
         return 0
 
     if args.cmd == "hostnames":

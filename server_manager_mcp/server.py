@@ -210,18 +210,93 @@ def manage_local_hostnames(action: str = "list", dry_run: bool = True) -> str:
 
 @mcp.tool()
 def manage_local_https(action: str = "status", dry_run: bool = True) -> str:
-    """Inspect, set up, trust, or regenerate the shared Roshi Local Root CA & multi-SAN TLS cert powering HTTPS on port 443 for all `roshi.*.local` domains.
+    """Inspect, set up, trust, reconcile, or regenerate the shared Roshi Local Root CA & multi-SAN TLS cert powering HTTPS on port 443 for all `roshi.*.local` and mDNS domains.
 
-    Actions: status, setup (trust CA + sync roshi.*.local hosts in one step), trust, regenerate.
+    Actions: status, setup (trust CA + sync roshi.*.local hosts in one step), trust, reconcile (auto-sync SANs + zero-restart Port-443 hot-reload + mDNS announce), regenerate (force reissue + live hot-reload), trust_audit, announce_mdns.
     """
     act = (action or "status").strip().lower()
     if act == "setup":
         return _fmt(_client().post("/api/v1/install/setup", {"trust_ca": True, "sync_hosts": True, "dry_run": dry_run}))
     if act == "trust":
         return _fmt(_client().post("/api/v1/tls/trust", {"dry_run": dry_run}))
+    if act == "reconcile":
+        return _fmt(_client().post("/api/v1/certs/reconcile", {"force": False, "announce_mdns": True}))
     if act == "regenerate":
-        return _fmt(_client().post("/api/v1/tls/regenerate", {}))
+        return _fmt(_client().post("/api/v1/tls/regenerate", {"announce_mdns": True}))
+    if act in ("trust_audit", "audit"):
+        return _fmt(_client().get("/api/v1/certs/trust-audit"))
+    if act in ("announce_mdns", "mdns"):
+        return _fmt(_client().post("/api/v1/certs/mdns/announce", {}))
     return _fmt(_client().get("/api/v1/tls"))
+
+
+@mcp.tool()
+def manage_certificates(
+    action: str = "status",
+    domain: str = "",
+    common_name: str = "",
+    dns_sans: list[str] | None = None,
+    ip_sans: list[str] | None = None,
+    validity_days: int = 397,
+    export_pfx: bool = False,
+    dry_run: bool = True,
+) -> str:
+    """Manage Roshi's shared Local Root CA, live Port-443 hot-reloading leaf certs, custom local domains, mDNS announcements, and standalone service cert issuance.
+
+    Actions:
+      - status: Full parsed X.509 CA + leaf inspection, SAN drift, expiry countdown, and live Port-443 SNI status.
+      - reconcile: Sync SANs/IPs across all registered MCPs, discovered plugins, and custom domains + zero-restart Port-443 hot-reload + mDNS announce.
+      - regenerate: Force-reissue leaf cert and hot-reload Port 443 live.
+      - trust_audit: Audit trust across OS Root, Node.js, Python, Git, and Firefox.
+      - add_domain / remove_domain / list_domains: Manage custom local domains with instant cert hot-reload.
+      - issue_cert / list_issued: Issue or list standalone PEM/PFX certs signed by the Roshi Local Root CA.
+      - announce_mdns: Broadcast unsolicited RFC 6762 mDNS announcements for active `.local` hostnames.
+    """
+    act = (action or "status").strip().lower().replace("-", "_")
+    if act == "reconcile":
+        return _fmt(_client().post("/api/v1/certs/reconcile", {"force": False, "announce_mdns": True}))
+    if act == "regenerate":
+        return _fmt(_client().post("/api/v1/tls/regenerate", {"announce_mdns": True}))
+    if act in ("trust_audit", "audit"):
+        return _fmt(_client().get("/api/v1/certs/trust-audit"))
+    if act == "list_domains":
+        return _fmt(_client().get("/api/v1/certs/custom-domains"))
+    if act == "add_domain":
+        return _fmt(_client().post("/api/v1/certs/custom-domains", {"domain": domain}))
+    if act == "remove_domain":
+        import urllib.parse as _up
+
+        return _fmt(_client().delete(f"/api/v1/certs/custom-domains/{_up.quote(domain, safe='')}"))
+    if act == "list_issued":
+        return _fmt(_client().get("/api/v1/certs/issued"))
+    if act == "issue_cert":
+        if dry_run:
+            return _fmt(
+                {
+                    "status": "dry_run",
+                    "common_name": common_name,
+                    "dns_sans": dns_sans or [common_name],
+                    "ip_sans": ip_sans or [],
+                    "validity_days": validity_days,
+                    "export_pfx": export_pfx,
+                    "note": "Re-run with dry_run=False to issue and write the signed certificate and private key.",
+                }
+            )
+        return _fmt(
+            _client().post(
+                "/api/v1/certs/issue",
+                {
+                    "common_name": common_name,
+                    "dns_sans": dns_sans or [],
+                    "ip_sans": ip_sans or [],
+                    "validity_days": validity_days,
+                    "export_pfx": export_pfx,
+                },
+            )
+        )
+    if act == "announce_mdns":
+        return _fmt(_client().post("/api/v1/certs/mdns/announce", {}))
+    return _fmt(_client().get("/api/v1/certs/status"))
 
 
 @mcp.tool()

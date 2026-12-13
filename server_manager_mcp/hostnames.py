@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import platform
 import re
 import socket
@@ -17,7 +19,7 @@ from .platform_net import get_lan_ipv4_addresses, get_primary_lan_ipv4, is_admin
 MANAGED_START = "# >>> ROSHI SERVER MANAGER HOSTNAMES >>>"
 MANAGED_END = "# <<< ROSHI SERVER MANAGER HOSTNAMES <<<"
 
-# Canonical local hostnames for all 13 Roshi / TWiN MCPs
+# Canonical local hostnames for Roshi / TWiN MCPs (dynamically extended by plugin.json discovery)
 CANONICAL_ROSHI_HOSTNAMES: dict[str, str] = {
     "roshi-speech-mcp": "roshi.speech.local",
     "roshi-model-manager-mcp": "roshi.models.local",
@@ -31,11 +33,14 @@ CANONICAL_ROSHI_HOSTNAMES: dict[str, str] = {
     "roshi-diarization-mcp": "roshi.diarization.local",
     "roshi-one-legal-mcp": "roshi.onelegal.local",
     "roshi-environment-mcp": "roshi.env.local",
+    "roshi-echoaction-mcp": "roshi.echoaction.local",
     "roshi-disk-space-mcp": "roshi.disk.local",
     "roshi-tyler-tech-mcp": "roshi.tyler.local",
     "roshi-truefiling-mcp": "roshi.truefiling.local",
     "roshi-ftr-mcp": "roshi.ftr.local",
     "roshi-chase-mcp": "roshi.chase.local",
+    "roshi-google-music-mcp": "roshi.music.local",
+    "roshi-cert-manager-mcp": "roshi.certs.local",
 }
 
 # Canonical sibling Roshi MCP daemons (server_id, display_name, hostname, default_port)
@@ -50,11 +55,14 @@ CANONICAL_ROSHI_SIBLINGS: tuple[tuple[str, str, str, int], ...] = (
     ("roshi-transcription-mcp", "Roshi's Transcription MCP", "roshi.transcription.local", 8791),
     ("roshi-one-legal-mcp", "Roshi's One Legal MCP", "roshi.onelegal.local", 8794),
     ("roshi-environment-mcp", "Roshi's Environment Manager", "roshi.env.local", 8795),
+    ("roshi-echoaction-mcp", "Roshi's EchoAction MCP", "roshi.echoaction.local", 8796),
     ("roshi-disk-space-mcp", "Roshi's Disk Space MCP", "roshi.disk.local", 8797),
     ("roshi-tyler-tech-mcp", "Roshi's Tyler Tech MCP", "roshi.tyler.local", 8798),
     ("roshi-truefiling-mcp", "Roshi's TrueFiling MCP", "roshi.truefiling.local", 8799),
     ("roshi-ftr-mcp", "Roshi's FTR MCP", "roshi.ftr.local", 8801),
     ("roshi-chase-mcp", "Roshi's Chase MCP", "roshi.chase.local", 8802),
+    ("roshi-google-music-mcp", "Roshi's Google Music MCP", "roshi.music.local", 8803),
+    ("roshi-cert-manager-mcp", "Roshi's Certificate Manager", "roshi.certs.local", 8804),
 )
 
 # Canonical daemon launch specs for on-demand socket activation when a PWA/browser visits https://roshi.<service>.local/
@@ -209,7 +217,78 @@ ROSHI_MCP_DAEMON_SPECS: dict[str, dict[str, Any]] = {
         "avatar_preset": "media-wave",
         "auto_start": False,
     },
+    "roshi-google-music-mcp": {
+        "name": "Roshi's Google Music MCP",
+        "hostname": "roshi.music.local",
+        "port": 8803,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "google_music_mcp.cli", "hosting", "serve", "--port", "8803"],
+        "category": "media",
+        "avatar_preset": "media-wave",
+        "auto_start": False,
+    },
+    "roshi-cert-manager-mcp": {
+        "name": "Roshi's Certificate Manager",
+        "hostname": "roshi.certs.local",
+        "port": 8804,
+        "health_path": "/api/v1/health",
+        "args": ["-m", "cert_manager_mcp.cli", "hosting", "serve", "--port", "8804"],
+        "category": "mcp",
+        "avatar_preset": "mcp-bridge",
+        "auto_start": False,
+    },
 }
+
+
+def discover_installed_roshi_plugins(plugins_root: Path | None = None) -> list[dict[str, Any]]:
+    """Dynamically discover installed Roshi MCP plugins & their declared daemon hostnames/ports.
+
+    Scans `~/.gemini/config/plugins/roshi-*/plugin.json` (or `ROSHI_PLUGINS_DIR`) so brand-new
+    Roshi MCPs automatically receive TLS SANs, mDNS resolution, hosts-file sync, and reverse-proxy
+    routes without hardcoding them in Server Manager.
+    """
+    if plugins_root is None:
+        env_dir = (os.environ.get("ROSHI_PLUGINS_DIR") or "").strip()
+        plugins_root = Path(env_dir) if env_dir else (Path.home() / ".gemini" / "config" / "plugins")
+    if not plugins_root.is_dir():
+        return []
+    discovered: list[dict[str, Any]] = []
+    for sub in sorted(plugins_root.iterdir()):
+        if not sub.is_dir() or not sub.name.lower().startswith("roshi-"):
+            continue
+        manifest = sub / "plugin.json"
+        if not manifest.is_file():
+            continue
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid = str(data.get("name") or sub.name).strip().lower()
+        display_name = str(data.get("displayName") or pid).strip()
+        daemon = data.get("daemon") if isinstance(data.get("daemon"), dict) else {}
+        raw_host = str(daemon.get("hostname") or data.get("canonical_url") or CANONICAL_ROSHI_HOSTNAMES.get(pid) or "").strip()
+        hostname = normalize_local_hostname(raw_host, pid) if raw_host else slugify_hostname(pid)
+        raw_port = daemon.get("port")
+        port: int | None = None
+        if raw_port is not None:
+            try:
+                port = int(raw_port)
+            except (TypeError, ValueError):
+                port = None
+        discovered.append(
+            {
+                "server_id": pid,
+                "name": display_name,
+                "hostname": hostname,
+                "port": port,
+                "health_path": str(daemon.get("health_path") or "/api/v1/health"),
+                "args": list(daemon.get("args") or []) if isinstance(daemon.get("args"), list) else [],
+                "plugin_dir": str(sub),
+            }
+        )
+    return discovered
 
 
 def get_hosts_file_path() -> Path:
@@ -303,7 +382,7 @@ def collect_hostname_routes(
             }
         )
 
-    # Built-in fallback routes for all 10 sibling Roshi local daemons
+    # Built-in fallback routes for all canonical sibling Roshi local daemons
     # so every canonical https://roshi.<service>.local/ works automatically!
     builtin_siblings = CANONICAL_ROSHI_SIBLINGS
     for sid, sname, shost, sport in builtin_siblings:
@@ -324,6 +403,30 @@ def collect_hostname_routes(
                 "zero_config_url": f"https://{localhost_alias_for(shost)}/",
                 "builtin": False,
                 "fallback_route": True,
+            }
+        )
+
+    # Auto-discovered installed Roshi plugins (`~/.gemini/config/plugins/roshi-*/plugin.json`)
+    for plug in discover_installed_roshi_plugins():
+        phost = normalize_local_hostname(plug.get("hostname"), plug.get("server_id", ""))
+        if not phost or phost in seen:
+            continue
+        seen.add(phost)
+        pport = plug.get("port")
+        routes.append(
+            {
+                "server_id": plug["server_id"],
+                "name": plug["name"],
+                "hostname": phost,
+                "localhost_alias": localhost_alias_for(phost),
+                "target_host": "127.0.0.1",
+                "port": pport,
+                "expected_exposure": "local_only",
+                "url": f"https://{phost}/",
+                "direct_url": f"https://{phost}/",
+                "zero_config_url": f"https://{localhost_alias_for(phost)}/",
+                "builtin": False,
+                "discovered_plugin": True,
             }
         )
     return routes
@@ -572,22 +675,47 @@ class MDNSResponder:
 
     def announce_machine(self) -> None:
         """Send an unsolicited RFC 6762 A-record announcement for `<machine-name>.local` on active LAN interfaces."""
+        primary_mdns, _aliases = get_machine_mdns_hostnames()
+        if primary_mdns:
+            self.announce_hostnames([primary_mdns])
+
+    def announce_hostnames(self, hostnames: list[str] | set[str]) -> int:
+        """Send unsolicited RFC 6762 A-record announcements for one or more `.local` hostnames on active LAN interfaces."""
         if not self._sock:
-            return
+            return 0
         lan_ip = self._get_lan_ip()
         if not lan_ip or not is_private_lan_ip(lan_ip):
-            return
-        primary_mdns, _aliases = get_machine_mdns_hostnames()
-        if not primary_mdns:
-            return
-        pkt = build_mdns_a_response(primary_mdns, lan_ip, ttl=120, tx_id=0, cache_flush=True)
-        for iface in get_lan_ipv4_addresses() or ["0.0.0.0"]:
+            return 0
+        clean_hosts = sorted({(h or "").strip().lower().rstrip(".") for h in hostnames if (h or "").strip().lower().rstrip(".").endswith(".local")})
+        if not clean_hosts:
+            return 0
+        sent = 0
+        ifaces = get_lan_ipv4_addresses() or ["0.0.0.0"]
+        for hn in clean_hosts:
+            pkt = build_mdns_a_response(hn, lan_ip, ttl=120, tx_id=0, cache_flush=True)
+            for iface in ifaces:
+                try:
+                    if iface != "0.0.0.0":
+                        self._sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface))
+                    self._sock.sendto(pkt, (self.MDNS_ADDR, self.MDNS_PORT))
+                    sent += 1
+                except OSError:
+                    continue
+        return sent
+
+    def refresh_multicast_membership(self) -> list[str]:
+        """Ensure all currently active LAN IPv4 interfaces are joined to the 224.0.0.251 mDNS multicast group."""
+        if not self._sock:
+            return []
+        joined_ifaces: list[str] = []
+        for iface in ["0.0.0.0", *get_lan_ipv4_addresses()]:
             try:
-                if iface != "0.0.0.0":
-                    self._sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(iface))
-                self._sock.sendto(pkt, (self.MDNS_ADDR, self.MDNS_PORT))
+                mreq = struct.pack("=4s4s", socket.inet_aton(self.MDNS_ADDR), socket.inet_aton(iface))
+                self._sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                joined_ifaces.append(iface)
             except OSError:
                 continue
+        return joined_ifaces
 
     def stop(self) -> None:
         self._stop.set()

@@ -958,9 +958,11 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
               <h2>Local Hostnames &amp; Shared Roshi HTTPS (roshi.*.local)</h2>
               <div class="toolbar">
                 <button type="button" class="gold sm" id="btn-install-setup">1-Click HTTPS + .local Setup</button>
+                <button type="button" class="sm" id="btn-reconcile-certs">Hot-Reload Certs &amp; mDNS</button>
                 <button type="button" class="sm" id="btn-trust-ca">Trust CA Only</button>
                 <a class="btn sm" href="/api/v1/tls/ca.crt" download="roshi-local-ca.crt" style="text-decoration:none;">Download CA .crt</a>
                 <button type="button" class="sm" id="btn-sync-hosts">Sync Hosts File</button>
+                <a class="btn sm" href="https://roshi.certs.local/" target="_blank" rel="noopener" style="text-decoration:none;border-color:rgba(212,168,83,0.45);color:var(--gold);">Open Cert Manager ↗</a>
               </div>
             </div>
             <div id="tls-summary" class="mono muted" style="font-size:12px;margin-bottom:6px;"></div>
@@ -1746,8 +1748,11 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
 
       const httpsTxt = tls.port_443_active ? 'HTTPS :443 ACTIVE' : 'HTTPS :443 off';
       const trustTxt = tls.trusted ? 'Roshi Local CA: TRUSTED' : 'Roshi Local CA: not yet trusted';
-      $('tls-summary').textContent = `${httpsTxt} · ${trustTxt} · ${tls.detail || ''}`;
-      $('tls-summary').style.color = (tls.port_443_active && tls.trusted) ? 'var(--ok)' : 'var(--gold)';
+      const leafDays = tls.leaf && tls.leaf.days_remaining != null ? ` · Leaf: ${Math.round(tls.leaf.days_remaining)}d left` : '';
+      const sanCnt = tls.san_audit ? ` · SANs: ${tls.san_audit.active_dns_count || 0} DNS / ${tls.san_audit.active_ip_count || 0} IP (${tls.san_audit.in_sync ? 'IN SYNC' : 'DRIFT'})` : '';
+      const liveTxt = tls.live && tls.live.live_hot_reload_enabled ? ` · SNI Hot-Reload: ON (${tls.live.reload_count || 0} reloads)` : '';
+      $('tls-summary').textContent = `${httpsTxt} · ${trustTxt}${leafDays}${sanCnt}${liveTxt}`;
+      $('tls-summary').style.color = (tls.port_443_active && tls.trusted && (!tls.san_audit || tls.san_audit.in_sync)) ? 'var(--ok)' : 'var(--gold)';
 
       const routes = hostnames.routes || [];
       const mdnsTxt = hostnames.mdns_active ? 'mDNS (.local): ACTIVE' : 'mDNS: inactive';
@@ -2140,6 +2145,14 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
         const trusted = res.trust?.trusted ? 'Trusted ✅' : 'Pending';
         const synced = res.hostnames?.synced ? 'Synced ✅' : 'Pending';
         alert(`Roshi Local HTTPS + .local Setup: ${res.status}\\nCA Trust: ${trusted}\\nHosts (.local): ${synced}\\n\\nTry: https://roshi.servers.local/ or https://roshi.servers.localhost/`);
+        await refreshNow();
+      } catch (e) { alert(e.message); }
+    });
+
+    $('btn-reconcile-certs').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/v1/certs/reconcile', { method: 'POST', body: JSON.stringify({ force: false, announce_mdns: true, reason: 'dashboard_reconcile' }) });
+        alert(`Certificates Reconciled (${res.status})\\nHot-reloaded Port 443: ${res.hot_reloaded ? 'YES (zero restart)' : 'Already current'}\\nDNS SANs: ${(res.dns_sans || []).length} · IP SANs: ${(res.ip_sans || []).length}\\nmDNS packets announced: ${res.mdns_announced_packets || 0}`);
         await refreshNow();
       } catch (e) { alert(e.message); }
     });

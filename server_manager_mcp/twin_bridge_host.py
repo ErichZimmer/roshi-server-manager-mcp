@@ -214,6 +214,8 @@ class BridgeHostRunner:
         self._browser = "chrome"
         self._hello_payload: dict[str, Any] = {}
         self._sse_thread: threading.Thread | None = None
+        self._origin_lock = threading.Lock()
+        self._request_origin: dict[str, str] = {}
 
     def _base_url_and_token(self) -> tuple[str, str]:
         auth = load_bridge_auth()
@@ -221,8 +223,17 @@ class BridgeHostRunner:
         token = str(auth.get("token") or "")
         return f"http://127.0.0.1:{port}", token
 
-    def _post_json(self, path: str, body: dict[str, Any], timeout: float = 4.0) -> dict[str, Any] | None:
+    def _post_json(
+        self,
+        path: str,
+        body: dict[str, Any],
+        timeout: float = 4.0,
+        *,
+        base_url_override: str | None = None,
+    ) -> dict[str, Any] | None:
         base_url, token = self._base_url_and_token()
+        if base_url_override:
+            base_url = base_url_override
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -278,11 +289,33 @@ class BridgeHostRunner:
                         if not line:
                             if data_lines:
                                 joined = "\n".join(data_lines)
-                                self._handle_sse_event(event_name, joined)
+                                self._handle_sse_event(event_name, joined, source_base_url=base_url)
                             event_name = "message"
                             data_lines = []
+                            cur_base, _ = self._base_url_and_token()
+                            if cur_base != base_url:
+                                _log_line(f"Server Manager port changed ({base_url} -> {cur_base}); reconnecting SSE.")
+                                if self._hello_payload:
+                                    self._post_json(
+                                        "/api/v1/twin-bridge/register",
+                                        self._hello_payload,
+                                        timeout=2.0,
+                                        base_url_override=cur_base,
+                                    )
+                                break
                             continue
                         if line.startswith(":"):
+                            cur_base, _ = self._base_url_and_token()
+                            if cur_base != base_url:
+                                _log_line(f"Server Manager port changed ({base_url} -> {cur_base}) on keepalive; reconnecting SSE.")
+                                if self._hello_payload:
+                                    self._post_json(
+                                        "/api/v1/twin-bridge/register",
+                                        self._hello_payload,
+                                        timeout=2.0,
+                                        base_url_override=cur_base,
+                                    )
+                                break
                             continue
                         if line.startswith("event:"):
                             event_name = line[6:].strip()
@@ -295,7 +328,7 @@ class BridgeHostRunner:
                     self._post_json("/api/v1/twin-bridge/register", self._hello_payload, timeout=2.0)
                 self._stop_event.wait(0.8)
 
-    def _handle_sse_event(self, event_name: str, data_str: str) -> None:
+    def _handle_sse_event(self, event_name: str, data_str: str, *, source_base_url: str = "") -> None:
         if event_name != "command" and not data_str.strip().startswith("{"):
             return
         try:
@@ -305,10 +338,16 @@ class BridgeHostRunner:
         if not isinstance(payload, dict):
             return
         if payload.get("request_id") and payload.get("action"):
+            req_id = str(payload["request_id"])
+            if source_base_url:
+                with self._origin_lock:
+                    if len(self._request_origin) > 200:
+                        self._request_origin.clear()
+                    self._request_origin[req_id] = source_base_url
             self._send_to_extension(
                 {
                     "type": "command",
-                    "request_id": payload["request_id"],
+                    "request_id": req_id,
                     "action": payload["action"],
                     "params": payload.get("params") or {},
                 }
@@ -347,20 +386,25 @@ class BridgeHostRunner:
             enriched["browser"] = self._browser or classify_browser(self._parent_exe, str(msg.get("browser_hint") or ""))
             self._hello_payload.update(enriched)
             self._post_json("/api/v1/twin-bridge/heartbeat", enriched, timeout=3.0)
+            self._ensure_sse_thread()
             return
 
         if mtype == "reply":
+            req_id = str(msg.get("request_id") or "")
+            with self._origin_lock:
+                origin_base = self._request_origin.pop(req_id, None)
             self._post_json(
                 "/api/v1/twin-bridge/reply",
                 {
                     "session_id": self._session_id,
-                    "request_id": msg.get("request_id"),
+                    "request_id": req_id,
                     "ok": bool(msg.get("ok", True)),
                     "result": msg.get("result"),
                     "error": msg.get("error"),
                     "error_code": msg.get("error_code"),
                 },
                 timeout=5.0,
+                base_url_override=origin_base,
             )
             return
 

@@ -59,13 +59,23 @@ from .hostnames import (
 )
 from .installer import run_ecosystem_install
 from .tls import (
+    DynamicSNIManager,
+    add_custom_domain,
+    audit_trust_stores,
     build_client_ssl_context,
     build_ios_mobileconfig,
     build_ssl_context,
     ensure_roshi_tls_certs,
+    export_ca_sync_bundle,
     get_ca_cert_fingerprint_sha256,
     get_ca_trust_status,
+    import_ca_sync_bundle,
+    inspect_tls_certificates,
     install_ca_trust,
+    issue_service_certificate,
+    list_issued_service_certificates,
+    load_custom_domains,
+    remove_custom_domain,
     render_trust_bootstrap_html,
 )
 from .keisaku import (
@@ -125,6 +135,9 @@ class DaemonCore:
         )
         self.port_80_active = False
         self.port_443_active = False
+        self.sni_manager: DynamicSNIManager | None = None
+        self._last_cert_reconcile_ts: float = 0.0
+        self._last_known_lan_ips: tuple[str, ...] = ()
 
     def _get_local_mdns_hostnames(self) -> set[str]:
         routes = collect_hostname_routes(
@@ -144,6 +157,13 @@ class DaemonCore:
         for hn in CANONICAL_ROSHI_HOSTNAMES.values():
             low = hn.strip().lower()
             if low.endswith(".local"):
+                names.add(low)
+                for cand in (build_single_label_mdns_hostname(low), build_machine_prefixed_hostname(low)):
+                    if cand:
+                        names.add(cand)
+        for dom in load_custom_domains(self.cfg):
+            low = dom.strip().lower()
+            if low.endswith(".local") and not low.startswith("*."):
                 names.add(low)
                 for cand in (build_single_label_mdns_hostname(low), build_machine_prefixed_hostname(low)):
                     if cand:
@@ -290,6 +310,7 @@ class DaemonCore:
                 severity="info",
             )
 
+        self.reconcile_certificates(force=False, reason=f"hosting_{target_mode or 'updated'}", announce_mdns=True)
         self.notify_state_changed()
         return {"status": "ok", "rotated": rotated, **self.get_hosting_status()}
 
@@ -315,13 +336,138 @@ class DaemonCore:
             _add(hn)
             _add(build_single_label_mdns_hostname(hn))
             _add(build_machine_prefixed_hostname(hn))
+        for dom in load_custom_domains(self.cfg):
+            _add(dom)
+            if dom.endswith(".local") and not dom.startswith("*."):
+                _add(build_single_label_mdns_hostname(dom))
+                _add(build_machine_prefixed_hostname(dom))
         primary_m, _ = get_machine_mdns_hostnames()
         if primary_m:
             _add(primary_m)
         return out
 
+    def _get_tls_extra_ips(self) -> list[str]:
+        """Return active private LAN IPv4 addresses so HTTPS certs always cover local LAN interfaces."""
+        try:
+            return list(get_lan_ipv4_addresses())
+        except Exception:
+            return []
+
+    def _is_allowed_sni_hostname(self, hostname: str) -> bool:
+        """Return True if an incoming SNI hostname belongs to Roshi's local ecosystem or registered/custom domains."""
+        hn = (hostname or "").strip().lower().rstrip(".")
+        if not hn:
+            return False
+        known = {h.lower() for h in self._get_all_tls_hostnames()}
+        if hn in known:
+            return True
+        stripped = strip_machine_hostname_prefix(hn)
+        if stripped and stripped in known:
+            return True
+        if hn.endswith(".localhost") and (hn[:-10] + ".local") in known:
+            return True
+        # Allow any roshi.<slug>.local or <machine>-roshi-<slug>.local pattern
+        slug = get_machine_mdns_slug()
+        if hn.startswith("roshi.") and (hn.endswith(".local") or hn.endswith(".localhost")):
+            return True
+        if slug and hn.startswith(f"{slug}-roshi-") and hn.endswith(".local"):
+            return True
+        if slug and hn.startswith(f"{slug}.roshi.") and hn.endswith(".local"):
+            return True
+        return False
+
+    def _record_cert_reload_event(self, res: dict[str, Any]) -> None:
+        try:
+            reason = str(res.get("reload_reason") or res.get("reason") or "reconcile")
+            serial = str(res.get("live_serial_hex") or (res.get("leaf") or {}).get("serial_hex") or "")
+            dns_cnt = len(res.get("dns_sans") or [])
+            ip_cnt = len(res.get("ip_sans") or [])
+            self.db.add_event(
+                "tls_cert_reloaded",
+                f"TLS certificate reconciled & hot-reloaded ({reason}): {dns_cnt} DNS SANs, {ip_cnt} IP SANs (serial {serial[:12]}).",
+                severity="info",
+                payload={
+                    "reason": reason,
+                    "serial_hex": serial,
+                    "dns_san_count": dns_cnt,
+                    "ip_san_count": ip_cnt,
+                    "hot_reloaded": bool(res.get("hot_reloaded")),
+                },
+            )
+        except Exception:
+            pass
+
+    def reconcile_certificates(
+        self,
+        *,
+        force: bool = False,
+        force_ca: bool = False,
+        extra_hostnames: list[str] | None = None,
+        reason: str = "reconcile",
+        announce_mdns: bool = True,
+    ) -> dict[str, Any]:
+        """Ensure TLS certs match all registered MCPs, plugins, mDNS aliases, custom domains & LAN IPs, and hot-reload Port 443."""
+        self._last_cert_reconcile_ts = time.monotonic()
+        self._last_known_lan_ips = tuple(sorted(self._get_tls_extra_ips()))
+        if self.sni_manager is not None:
+            res = self.sni_manager.reload(
+                extra_hostnames=extra_hostnames,
+                force=force,
+                force_ca=force_ca,
+                reason=reason,
+            )
+        else:
+            hostnames = self._get_all_tls_hostnames()
+            if extra_hostnames:
+                hostnames.extend(extra_hostnames)
+            res = ensure_roshi_tls_certs(
+                self.cfg,
+                hostnames,
+                extra_ips=self._get_tls_extra_ips(),
+                force_regenerate_leaf=force,
+                force_regenerate_ca=force_ca,
+                preserve_existing_ips=False,
+            )
+            res["hot_reloaded"] = False
+            res["reload_reason"] = reason
+            if res.get("regenerated"):
+                self._record_cert_reload_event(res)
+
+        mdns_announced = 0
+        if announce_mdns and self.mdns.active:
+            try:
+                self.mdns.refresh_multicast_membership()
+                mdns_announced = self.mdns.announce_hostnames(self._get_intranet_mdns_hostnames())
+            except Exception:
+                mdns_announced = 0
+        res["mdns_announced_packets"] = mdns_announced
+        return res
+
+    def get_certificates_status(self) -> dict[str, Any]:
+        """Return full parsed certificate, SAN drift, live Port-443 reload, and custom-domain status."""
+        return inspect_tls_certificates(
+            self.cfg,
+            self._get_all_tls_hostnames(),
+            desired_extra_ips=self._get_tls_extra_ips(),
+            port_443_active=self.port_443_active,
+            sni_manager=self.sni_manager,
+        )
+
     def run_cycle(self, force_refresh_network: bool = False, emit_popups: bool = True) -> dict[str, Any]:
         self.supervisor.tick_managed_servers()
+        # Periodic / LAN-IP-change auto-reconcile of TLS SANs, expiry renewal, and mDNS announcements
+        try:
+            now_mono = time.monotonic()
+            cur_lan_ips = tuple(sorted(self._get_tls_extra_ips()))
+            lan_changed = bool(self._last_known_lan_ips and cur_lan_ips != self._last_known_lan_ips)
+            if lan_changed or (now_mono - self._last_cert_reconcile_ts) >= 60.0:
+                self.reconcile_certificates(
+                    force=False,
+                    reason="lan_ip_changed" if lan_changed else "periodic_watch",
+                    announce_mdns=lan_changed,
+                )
+        except Exception:
+            pass
         scan = scan_listening_ports(
             self.db,
             include_upnp=self.cfg.check_upnp,
@@ -639,7 +785,7 @@ class DaemonCore:
                 port_80_active=self.port_80_active,
                 self_exposure=self.cfg.hosting_mode,
             ),
-            "tls": get_ca_trust_status(self.cfg, port_443_active=self.port_443_active),
+            "tls": self.get_certificates_status(),
             "servers": self.supervisor.list_servers(live_listeners=listeners),
             "scan": scan,
             "traffic": traffic,
@@ -1440,8 +1586,20 @@ def build_http_server(
                 )
                 return
 
-            if path == "/api/v1/tls":
-                self._send_json(get_ca_trust_status(core.cfg, port_443_active=core.port_443_active))
+            if path in ("/api/v1/tls", "/api/v1/certs/status"):
+                self._send_json(core.get_certificates_status())
+                return
+
+            if path == "/api/v1/certs/trust-audit":
+                self._send_json(audit_trust_stores(core.cfg, port_443_active=core.port_443_active))
+                return
+
+            if path == "/api/v1/certs/issued":
+                self._send_json({"certs": list_issued_service_certificates(core.cfg)})
+                return
+
+            if path == "/api/v1/certs/custom-domains":
+                self._send_json({"domains": load_custom_domains(core.cfg)})
                 return
 
             if path == "/api/v1/browser/profiles":
@@ -1490,6 +1648,7 @@ def build_http_server(
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
+                core.twin_bridge.attach_stream(sid)
                 try:
                     self.wfile.write(b": twin-bridge-stream-ready\n\n")
                     self.wfile.flush()
@@ -1510,10 +1669,16 @@ def build_http_server(
                             self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
+                finally:
+                    core.twin_bridge.detach_stream(sid)
                 return
 
             if path == "/api/v1/tls/ca.crt":
-                info = ensure_roshi_tls_certs(core.cfg, core._get_all_tls_hostnames())
+                info = ensure_roshi_tls_certs(
+                    core.cfg,
+                    core._get_all_tls_hostnames(),
+                    extra_ips=core._get_tls_extra_ips(),
+                )
                 ca_path = Path(info["ca_cert_path"])
                 if ca_path.exists():
                     self._send_bytes(ca_path.read_bytes(), "application/x-x509-ca-cert")
@@ -1656,8 +1821,24 @@ def build_http_server(
 
                 if path == "/api/v1/servers":
                     srv = core.supervisor.register_server(body)
+                    cert_sync = core.reconcile_certificates(
+                        force=False,
+                        reason=f"server_registered:{srv.get('server_id') or srv.get('name') or 'unknown'}",
+                        announce_mdns=True,
+                    )
                     core.notify_state_changed()
-                    self._send_json({"status": "ok", "server": srv})
+                    self._send_json(
+                        {
+                            "status": "ok",
+                            "server": srv,
+                            "tls_sync": {
+                                "regenerated": bool(cert_sync.get("regenerated")),
+                                "hot_reloaded": bool(cert_sync.get("hot_reloaded")),
+                                "dns_san_count": len(cert_sync.get("dns_sans") or []),
+                                "mdns_announced_packets": int(cert_sync.get("mdns_announced_packets") or 0),
+                            },
+                        }
+                    )
                     return
 
                 if path.startswith("/api/v1/servers/") and path.endswith("/exposure"):
@@ -1669,6 +1850,12 @@ def build_http_server(
                         require_auth=bool(body.get("require_auth", True)),
                         dry_run=bool(body.get("dry_run", False)),
                     )
+                    if not bool(body.get("dry_run", False)):
+                        res["tls_sync"] = core.reconcile_certificates(
+                            force=False,
+                            reason=f"exposure_changed:{sid}:{exposure}",
+                            announce_mdns=True,
+                        )
                     core.notify_state_changed()
                     self._send_json(res)
                     return
@@ -1971,14 +2158,124 @@ def build_http_server(
                     self._send_json(res)
                     return
 
-                if path == "/api/v1/tls/regenerate":
-                    res = ensure_roshi_tls_certs(
-                        core.cfg,
-                        core._get_all_tls_hostnames(),
-                        force_regenerate_leaf=True,
+                if path in ("/api/v1/tls/regenerate", "/api/v1/certs/reconcile"):
+                    force_flag = True if path == "/api/v1/tls/regenerate" else bool(body.get("force", False))
+                    extra_h = body.get("extra_hostnames") if isinstance(body.get("extra_hostnames"), list) else None
+                    res = core.reconcile_certificates(
+                        force=force_flag,
+                        extra_hostnames=[str(x) for x in extra_h] if extra_h else None,
+                        reason=str(body.get("reason") or ("manual_regenerate" if force_flag else "manual_reconcile")),
+                        announce_mdns=bool(body.get("announce_mdns", True)),
                     )
                     core.notify_state_changed()
-                    self._send_json({"status": "regenerated", **res})
+                    self._send_json({"status": "regenerated" if res.get("regenerated") else "up_to_date", **res})
+                    return
+
+                if path == "/api/v1/certs/custom-domains":
+                    dom = str(body.get("domain") or "").strip()
+                    res = add_custom_domain(core.cfg, dom)
+                    sync_res = core.reconcile_certificates(
+                        force=False,
+                        reason=f"custom_domain_added:{res['domain']}",
+                        announce_mdns=True,
+                    )
+                    core.notify_state_changed()
+                    self._send_json({**res, "tls_sync": sync_res})
+                    return
+
+                if path == "/api/v1/certs/issue":
+                    if not is_loopback_ip(self._client_ip()):
+                        self._send_json({"error": "Issuing standalone private-key certificates is loopback-only."}, status=403)
+                        return
+                    cn = str(body.get("common_name") or "").strip()
+                    dns_sans = body.get("dns_sans") if isinstance(body.get("dns_sans"), list) else None
+                    ip_sans = body.get("ip_sans") if isinstance(body.get("ip_sans"), list) else None
+                    res = issue_service_certificate(
+                        core.cfg,
+                        common_name=cn,
+                        dns_sans=[str(x) for x in dns_sans] if dns_sans else None,
+                        ip_sans=[str(x) for x in ip_sans] if ip_sans else None,
+                        validity_days=int(body.get("validity_days") or 397),
+                        export_pfx=bool(body.get("export_pfx", False)),
+                        pfx_passphrase=str(body.get("pfx_passphrase") or ""),
+                        output_dir=body.get("output_dir") or None,
+                    )
+                    core.db.add_event(
+                        "tls_service_cert_issued",
+                        f"Issued standalone service certificate for {res['common_name']} ({res['cert_path']}).",
+                        severity="info",
+                        payload={"common_name": res["common_name"], "cert_path": res["cert_path"]},
+                    )
+                    core.notify_state_changed()
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/certs/mdns/announce":
+                    joined = core.mdns.refresh_multicast_membership() if core.mdns.active else []
+                    targets = body.get("hostnames") if isinstance(body.get("hostnames"), list) else list(core._get_intranet_mdns_hostnames())
+                    sent = core.mdns.announce_hostnames(targets) if core.mdns.active else 0
+                    self._send_json(
+                        {
+                            "status": "announced" if core.mdns.active else "mdns_inactive",
+                            "mdns_active": core.mdns.active,
+                            "interfaces": joined,
+                            "hostnames": sorted(set(str(h) for h in targets)),
+                            "packets_sent": sent,
+                        }
+                    )
+                    return
+
+                if path == "/api/v1/certs/ca/rotate":
+                    if not is_loopback_ip(self._client_ip()):
+                        self._send_json({"error": "Root CA rotation is loopback-only."}, status=403)
+                        return
+                    dry = bool(body.get("dry_run", True))
+                    confirm = bool(body.get("confirm", False))
+                    if dry or not confirm:
+                        self._send_json(
+                            {
+                                "status": "dry_run",
+                                "warning": "Rotating the Roshi Local Root CA creates a brand-new CA keypair (backing up the old CA) and requires re-trusting the CA on this host and LAN devices. Pass dry_run=False and confirm=True to proceed.",
+                                "current_ca": core.get_certificates_status().get("ca"),
+                            }
+                        )
+                        return
+                    res = core.reconcile_certificates(force=True, force_ca=True, reason="ca_rotated", announce_mdns=True)
+                    core.db.add_event(
+                        "tls_ca_rotated",
+                        "Rotated Roshi Local Root CA and hot-reloaded Port-443 leaf certificate.",
+                        severity="warn",
+                    )
+                    core.notify_state_changed()
+                    self._send_json({"status": "ca_rotated", **res})
+                    return
+
+                if path == "/api/v1/certs/ca/export-sync":
+                    if not is_loopback_ip(self._client_ip()):
+                        self._send_json({"error": "CA sync export is loopback-only."}, status=403)
+                        return
+                    res = export_ca_sync_bundle(
+                        core.cfg,
+                        passphrase=str(body.get("passphrase") or ""),
+                        output_path=body.get("output_path") or None,
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/certs/ca/import-sync":
+                    if not is_loopback_ip(self._client_ip()):
+                        self._send_json({"error": "CA sync import is loopback-only."}, status=403)
+                        return
+                    res = import_ca_sync_bundle(
+                        core.cfg,
+                        bundle_path=str(body.get("bundle_path") or ""),
+                        passphrase=str(body.get("passphrase") or ""),
+                        hostnames=core._get_all_tls_hostnames(),
+                        extra_ips=core._get_tls_extra_ips(),
+                    )
+                    core.reconcile_certificates(force=True, reason="ca_sync_imported", announce_mdns=True)
+                    core.notify_state_changed()
+                    self._send_json(res)
                     return
 
                 if path == "/api/v1/daemon/autostart":
@@ -2022,8 +2319,16 @@ def build_http_server(
                 if path.startswith("/api/v1/servers/"):
                     sid = urllib.parse.unquote(path.split("/")[4])
                     res = core.supervisor.unregister_server(sid, stop_if_running=True)
+                    core.reconcile_certificates(force=False, reason=f"server_unregistered:{sid}", announce_mdns=True)
                     core.notify_state_changed()
                     self._send_json(res)
+                    return
+                if path.startswith("/api/v1/certs/custom-domains/"):
+                    dom = urllib.parse.unquote(path.split("/", 5)[5])
+                    res = remove_custom_domain(core.cfg, dom)
+                    sync_res = core.reconcile_certificates(force=False, reason=f"custom_domain_removed:{dom}", announce_mdns=True)
+                    core.notify_state_changed()
+                    self._send_json({**res, "tls_sync": sync_res})
                     return
                 if path.startswith("/api/v1/allowlist/"):
                     rid = urllib.parse.unquote(path.split("/")[4])
@@ -2202,8 +2507,15 @@ def serve_forever(host: str | None = None, port: int | None = None, require_auth
     cfg = load_config()
     if host:
         cfg.daemon_host = host
-    if port:
+    if port is not None:
         cfg.daemon_port = int(port)
+    # Single-instance guard: never spawn a duplicate daemon on an ephemeral fallback port
+    # (which would overwrite twin_bridge_auth.json and split-brain TWiN's Bridge SSE streams!)
+    if cfg.daemon_port > 0:
+        already_up, existing_info = is_daemon_running(cfg)
+        existing_pid = int(existing_info.get("pid") or 0) if isinstance(existing_info, dict) else 0
+        if already_up and existing_pid != os.getpid():
+            return 0
     explicit_require_auth = bool(require_auth)
     if cfg.hosting_mode == "intranet" or cfg.daemon_host not in ("127.0.0.1", "localhost", "::1"):
         ensure_daemon_token(cfg, rotate=False)
@@ -2249,13 +2561,18 @@ def serve_forever(host: str | None = None, port: int | None = None, require_auth
             core.port_80_active = False
             port80_server = None
 
-    # Opportunistic port-443 HTTPS reverse-proxy listener using one shared Roshi Local Root CA
-    # so `https://roshi.servers.local/` (and every `https://roshi.<service>.local/`) works cleanly!
+    # Opportunistic port-443 HTTPS reverse-proxy listener using DynamicSNIManager
+    # so `https://roshi.<service>.local/` + mDNS hostnames hot-reload with ZERO restarts!
     port443_server: ThreadingHTTPServer | None = None
     if cfg.daemon_port != 443:
         try:
-            extra_ips = get_lan_ipv4_addresses() if any_intranet else None
-            ssl_ctx, _ = build_ssl_context(core.cfg, core._get_all_tls_hostnames(), extra_ips=extra_ips)
+            core.sni_manager = DynamicSNIManager(
+                core.cfg,
+                get_hostnames_fn=core._get_all_tls_hostnames,
+                get_extra_ips_fn=core._get_tls_extra_ips,
+                is_allowed_sni_fn=core._is_allowed_sni_hostname,
+                on_reload_fn=core._record_cert_reload_event,
+            )
             port443_server = build_http_server(
                 core,
                 host=proxy_bind_host,
@@ -2263,7 +2580,7 @@ def serve_forever(host: str | None = None, port: int | None = None, require_auth
                 require_auth=proxy_require_auth,
                 allow_loopback_without_auth=not explicit_require_auth,
             )
-            port443_server.socket = ssl_ctx.wrap_socket(port443_server.socket, server_side=True)
+            port443_server.socket = core.sni_manager.master_context.wrap_socket(port443_server.socket, server_side=True)
             core.port_443_active = True
             threading.Thread(
                 target=port443_server.serve_forever,
@@ -2273,6 +2590,7 @@ def serve_forever(host: str | None = None, port: int | None = None, require_auth
             ).start()
         except Exception:
             core.port_443_active = False
+            core.sni_manager = None
             if port443_server is not None:
                 try:
                     port443_server.server_close()

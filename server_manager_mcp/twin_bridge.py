@@ -309,6 +309,7 @@ class BridgeSession:
     controlled_tabs: list[dict[str, Any]] = field(default_factory=list)
     connected_at: float = field(default_factory=time.time)
     last_seen_at: float = field(default_factory=time.time)
+    active_streams: int = 0
     command_queue: queue.Queue[dict[str, Any]] = field(default_factory=queue.Queue)
     cond: threading.Condition = field(default_factory=threading.Condition)
 
@@ -335,6 +336,7 @@ class BridgeSession:
             "profile_display_name": self.profile_display_name,
             "profile_email": self.profile_email,
             "paused": bool(self.paused),
+            "sse_connected": self.active_streams > 0,
             "capabilities": dict(self.capabilities or {}),
             "controlled_tabs_count": len(safe_tabs),
             "controlled_tabs": safe_tabs,
@@ -494,6 +496,19 @@ class TwinBridgeHub:
         with self._lock:
             return self._sessions.get(session_id)
 
+    def attach_stream(self, session_id: str) -> None:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is not None:
+                sess.active_streams += 1
+                sess.last_seen_at = time.time()
+
+    def detach_stream(self, session_id: str) -> None:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is not None:
+                sess.active_streams = max(0, sess.active_streams - 1)
+
     def resolve_target_session(
         self,
         *,
@@ -510,6 +525,10 @@ class TwinBridgeHub:
             active = [s for s in self._sessions.values() if not s.paused]
             if not active:
                 return None
+            # Prefer sessions that currently have a live SSE stream attached
+            streamed = [s for s in active if s.active_streams > 0]
+            if streamed:
+                active = streamed
 
             bid = (browser or "").strip().lower()
             pdir = (profile_directory or "").strip().lower()

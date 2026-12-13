@@ -15,7 +15,7 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-$scratch = "C:\Users\codex\.gemini\antigravity\scratch"
+$scratch = Join-Path $HOME ".gemini\antigravity\scratch"
 $topics = @(
     "mcp", "mcp-server", "model-context-protocol",
     "antigravity", "hermes", "codex", "claude-code",

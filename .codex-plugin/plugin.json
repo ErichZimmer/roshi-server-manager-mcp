@@ -1,6 +1,6 @@
 {
   "name": "roshi-server-manager-mcp",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Cross-platform local server & port manager, exposure scanner (local / intranet / internet), roshi.*.local local hostnames, live traffic breakdown, behavioral threat detector, and Roshi's Keisaku warning & strike controls.",
   "author": {
     "name": "RIAEvangelist (Roshi)",
