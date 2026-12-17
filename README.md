@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.3-d4a853?style=flat-square" alt="Version 0.2.3">
+  <img src="https://img.shields.io/badge/version-0.2.4-d4a853?style=flat-square" alt="Version 0.2.4">
   <img src="https://img.shields.io/badge/python-%3E%3D3.10-38bdf8?style=flat-square&logo=python&logoColor=white" alt="Python >=3.10">
   <img src="https://img.shields.io/badge/MCP-2.x%20stdio%20%2B%20HTTP-0ea5e9?style=flat-square" alt="MCP 2.x stdio + HTTP">
   <img src="https://img.shields.io/badge/hosts-Hermes%20%7C%20Antigravity%20%7C%20Claude%20%7C%20Codex%20%7C%20VS%20Code-1e293b?style=flat-square" alt="Hermes | Antigravity | Claude | Codex | VS Code">
@@ -80,6 +80,14 @@ Built with **first-class support for Hermes, OpenClaw, goose, Cline, Continue, V
      - **Not a Threat** — adds a structured allowlist rule (pinned to executable SHA-256 when available) so it stops alerting.
 
 > **Honest security note:** Roshi's Server Manager is a user-space cross-platform server & network guardian using behavioral heuristics, socket/process telemetry, and threat-intel indicators. It complements—rather than replaces—a kernel-level antivirus/EDR.
+
+---
+
+## Roshi's Keisaku Threat Guardian
+
+<p align="center">
+  <img src="assets/roshi-keisaku-guardian.png" alt="Roshi deflecting incoming crimson threat beacons off a glowing golden sanctuary dome with his hardwood Keisaku staff while calm sky-cyan local server lanterns orbit safely inside" width="100%" />
+</p>
 
 ## Quick Start
 

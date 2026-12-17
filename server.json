@@ -3,7 +3,7 @@
   "name": "io.github.RIAEvangelist/roshi-server-manager-mcp",
   "title": "Roshi's Server Manager MCP",
   "description": "Local server & port guardian with exposure audit, .local HTTPS routing & Keisaku threat defense.",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "websiteUrl": "https://riaevangelist.github.io/roshi-server-manager-mcp/",
   "repository": {
     "url": "https://github.com/RIAEvangelist/roshi-server-manager-mcp",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "roshi-server-manager-mcp",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "transport": {
         "type": "stdio"
       }

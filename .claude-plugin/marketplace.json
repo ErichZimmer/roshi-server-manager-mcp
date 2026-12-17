@@ -6,13 +6,13 @@
   },
   "metadata": {
     "description": "Official plugin marketplace for Roshi's Server Manager MCP — cross-platform local server & port registry, roshi.*.local hostnames, exposure audit, live traffic monitor, and Keisaku threat guardian.",
-    "version": "0.2.3"
+    "version": "0.2.4"
   },
   "plugins": [
     {
       "name": "roshi-server-manager-mcp",
       "description": "Register, start/stop, and audit local servers & ports, inspect local vs intranet vs internet traffic, map roshi.*.local hostnames, and strike network threats with Roshi's Keisaku.",
-      "version": "0.2.3",
+      "version": "0.2.4",
       "source": "./"
     }
   ]
