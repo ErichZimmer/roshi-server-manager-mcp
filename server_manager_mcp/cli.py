@@ -91,6 +91,25 @@ def main() -> int:
     p_kei.add_argument("action", choices=["on", "off", "status"])
     sub.add_parser("test-keisaku", help="Trigger a safe simulated Keisaku desktop warning popup")
 
+    p_bw = sub.add_parser("browser-windows", help="List browser windows & tabs across paired TWiN's Bridge profiles")
+    p_bw.add_argument("--browser", default="")
+    p_bw.add_argument("--profile", default="")
+    p_bw.add_argument("--account", default="")
+    p_bw.add_argument("--no-tabs", action="store_true")
+
+    p_ct = sub.add_parser("cleanup-tabs", help="Deduplicate tabs (and optionally close zombie windows) across paired TWiN's Bridge profiles")
+    p_ct.add_argument("--browser", default="")
+    p_ct.add_argument("--profile", default="")
+    p_ct.add_argument("--domain", default="")
+    p_ct.add_argument("--url-prefix", default="")
+    p_ct.add_argument("--close-zombies", action="store_true")
+    p_ct.add_argument("--dry-run", action="store_true")
+
+    p_cz = sub.add_parser("close-zombies", help="Close single-tab zombie windows across paired TWiN's Bridge profiles")
+    p_cz.add_argument("--browser", default="")
+    p_cz.add_argument("--profile", default="")
+    p_cz.add_argument("--dry-run", action="store_true")
+
     args = parser.parse_args()
     cfg = load_config()
 
@@ -278,6 +297,35 @@ def main() -> int:
         return 0
     if args.cmd == "test-keisaku":
         print(json.dumps(client.post("/api/v1/alerts/test", {"launch_popup": True}), indent=2))
+        return 0
+    if args.cmd == "browser-windows":
+        q: dict[str, str] = {"include_tabs": "false" if args.no_tabs else "true"}
+        if args.browser:
+            q["browser"] = args.browser
+        if args.profile:
+            q["profile_directory"] = args.profile
+        if args.account:
+            q["account_hint"] = args.account
+        print(json.dumps(client.get("/api/v1/browser/windows", params=q), indent=2))
+        return 0
+    if args.cmd == "cleanup-tabs":
+        payload = {
+            "browser": args.browser,
+            "profile_directory": args.profile,
+            "domain": args.domain,
+            "url_prefix": args.url_prefix,
+            "close_zombies": bool(args.close_zombies),
+            "dry_run": bool(args.dry_run),
+        }
+        print(json.dumps(client.post("/api/v1/browser/tabs/cleanup", payload, timeout=30.0), indent=2))
+        return 0
+    if args.cmd == "close-zombies":
+        payload = {
+            "browser": args.browser,
+            "profile_directory": args.profile,
+            "dry_run": bool(args.dry_run),
+        }
+        print(json.dumps(client.post("/api/v1/browser/windows/close-zombies", payload, timeout=25.0), indent=2))
         return 0
     return 0
 

@@ -111,13 +111,27 @@ def build_httpx_cookies(cookies: list[dict[str, Any]]) -> Any:
     return jar
 
 
+def _has_local_bridge_pairing() -> bool:
+    """Return True if local Server Manager shared auth shows at least one paired TWiN's Bridge extension."""
+    auth_path = _get_shared_dir() / "twin_bridge_auth.json"
+    if not auth_path.is_file():
+        return False
+    try:
+        raw = json.loads(auth_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return bool(raw.get("allowed_extension_ids"))
+    except Exception:
+        pass
+    return False
+
+
 def get_twin_bridge_status(
     *,
     browser_id: str | None = None,
     profile_directory: str | None = None,
     account_hint: str | None = None,
     mcp_id: str = "",
-    timeout: float = 0.8,
+    timeout: float = 4.0,
 ) -> dict[str, Any]:
     """Query Roshi Server Manager's TWiN's Bridge status (safe metadata only, never throws)."""
     port, _token = _load_bridge_auth()
@@ -132,14 +146,19 @@ def get_twin_bridge_status(
         params["mcp_id"] = mcp_id
     qs = f"?{urllib.parse.urlencode(params)}" if params else ""
     url = f"http://127.0.0.1:{port}/api/v1/twin-bridge/status{qs}"
-    req = urllib.request.Request(url, method="GET")
-    try:
-        with _loopback_opener().open(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, dict):
-                return data
-    except Exception:
-        pass
+    opener = _loopback_opener()
+    eff_timeout = max(0.2, float(timeout))
+    for attempt in range(2):
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with opener.open(req, timeout=eff_timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.15)
+                continue
     return {
         "server_manager_online": False,
         "extension_installed": False,
@@ -191,6 +210,14 @@ def _match_session(
         for s in active:
             if str(s.get("profile_email") or "").strip().lower() == hint:
                 return s
+        # Caller explicitly targeted a specific email; never collide with a session belonging
+        # to a DIFFERENT known email (only allow a session with blank/unknown profile_email).
+        unknown_email = [
+            s for s in active
+            if not str(s.get("profile_email") or "").strip()
+            and (not bid or str(s.get("browser") or "").lower() == bid)
+        ]
+        return unknown_email[0] if unknown_email else None
     if bid:
         same_browser = [s for s in active if str(s.get("browser") or "").lower() == bid]
         if same_browser:
@@ -251,6 +278,15 @@ def ensure_twin_bridge_session(
         mcp_id=mcp_id,
     )
     if not st.get("server_manager_online"):
+        if (
+            raise_if_installed
+            and _has_local_bridge_pairing()
+            and not _cdp_fallback_forced_by_env()
+        ):
+            raise TwinBridgeInstalledButUnavailableError(
+                "TWiN's Bridge is paired locally, but Roshi Server Manager did not answer "
+                "/api/v1/twin-bridge/status in time; refusing to fall back to Chrome remote debugging."
+            )
         return None
 
     eff_pdir = profile_directory or st.get("target_profile_directory") or None
@@ -504,26 +540,109 @@ class TwinBridgeClient:
         )
         return sanitize_playwright_cookies((res or {}).get("cookies") or [])
 
+    def is_tab_responsive(self, tab_id: int, *, timeout: float = 3.5) -> bool:
+        """Fast non-debugger liveness probe; returns False when a tab is wedged or blocked by a modal dialog."""
+        try:
+            res = self.dispatch(
+                "scripting.action",
+                {"tabId": int(tab_id), "action": "page_info"},
+                timeout=timeout,
+            )
+            info = (res or {}).get("result")
+            return isinstance(info, dict) and bool(info.get("url") or info.get("readyState"))
+        except Exception:
+            return False
+
+    def list_windows(
+        self,
+        *,
+        include_tabs: bool = True,
+        window_types: list[str] | None = None,
+        timeout: float = 12.0,
+    ) -> dict[str, Any]:
+        """List browser windows and tabs across the paired profile (blocklist-filtered)."""
+        payload: dict[str, Any] = {"include_tabs": bool(include_tabs)}
+        if window_types:
+            payload["window_types"] = [str(wt) for wt in window_types if str(wt).strip()]
+        res = self.dispatch("windows.list", payload, timeout=timeout)
+        return dict(res or {})
+
+    def close_window(
+        self,
+        window_id: int,
+        *,
+        dry_run: bool = False,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        """Close a browser window cleanly while preserving the profile's last remaining window."""
+        res = self.dispatch(
+            "windows.close",
+            {"windowId": int(window_id), "dry_run": bool(dry_run)},
+            timeout=timeout,
+        )
+        return dict(res or {})
+
+    def deduplicate_tabs(
+        self,
+        *,
+        window_id: int | None = None,
+        url_prefix: str = "",
+        domain: str = "",
+        strip_hash: bool = True,
+        strip_query: bool = False,
+        preserve_pinned: bool = True,
+        preserve_active: bool = False,
+        preserve_controlled: bool = True,
+        dry_run: bool = False,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        """Deduplicate matching open tabs within the paired browser profile."""
+        payload: dict[str, Any] = {
+            "strip_hash": bool(strip_hash),
+            "strip_query": bool(strip_query),
+            "preserve_pinned": bool(preserve_pinned),
+            "preserve_active": bool(preserve_active),
+            "preserve_controlled": bool(preserve_controlled),
+            "dry_run": bool(dry_run),
+        }
+        if window_id is not None:
+            payload["windowId"] = int(window_id)
+        if url_prefix:
+            payload["url_prefix"] = str(url_prefix)
+        if domain:
+            payload["domain"] = str(domain)
+        res = self.dispatch("tabs.deduplicate", payload, timeout=timeout)
+        return dict(res or {})
+
     def ensure_tab(
         self,
         url: str,
         *,
         match_prefixes: list[str] | None = None,
         activate: bool = True,
+        focus_window: bool = False,
         navigate_if_different: bool = False,
         indicator: dict[str, Any] | None = None,
+        exclude_tab_ids: list[int] | set[int] | None = None,
+        force_new: bool = False,
         timeout: float = 40.0,
     ) -> tuple[dict[str, Any], bool]:
+        payload: dict[str, Any] = {
+            "url": url,
+            "match_prefixes": ["__never_reuse__"] if force_new else match_prefixes,
+            "activate": activate,
+            "focus_window": bool(focus_window),
+            "navigate_if_different": navigate_if_different,
+            "indicator": indicator,
+            "timeout_ms": int(timeout * 1000),
+        }
+        if force_new:
+            payload["force_new"] = True
+        if exclude_tab_ids:
+            payload["exclude_tab_ids"] = [int(x) for x in exclude_tab_ids if int(x) > 0]
         res = self.dispatch(
             "tabs.ensure",
-            {
-                "url": url,
-                "match_prefixes": match_prefixes,
-                "activate": activate,
-                "navigate_if_different": navigate_if_different,
-                "indicator": indicator,
-                "timeout_ms": int(timeout * 1000),
-            },
+            payload,
             timeout=timeout + 5.0,
         )
         tab = (res or {}).get("tab") or {}
@@ -535,18 +654,88 @@ class TwinBridgeClient:
         *,
         match_prefixes: list[str] | None = None,
         activate: bool = True,
+        focus_window: bool = False,
         service_name: str = "TWiN's Bridge",
         status_text: str = "Agent Active",
+        exclude_tab_ids: list[int] | set[int] | None = None,
+        force_new: bool = False,
+        probe_timeout: float = 3.5,
     ) -> tuple["TwinBridgeContext", "TwinBridgePage", bool]:
+        indicator = {
+            "serviceName": service_name,
+            "statusText": status_text,
+            "mode": "active",
+        }
+        excluded = {int(x) for x in (exclude_tab_ids or []) if int(x) > 0}
+        prefixes = [
+            str(p).lower()
+            for p in (match_prefixes or [target_url.split("#")[0].split("?")[0]])
+            if str(p).strip()
+        ]
+
+        if not force_new:
+            try:
+                listed = self.dispatch("tabs.list", {}, timeout=8.0) or {}
+                tabs = list(listed.get("tabs") or [])
+            except Exception:
+                tabs = []
+
+            candidates = [
+                t
+                for t in tabs
+                if t.get("id")
+                and int(t["id"]) not in excluded
+                and any(str(t.get("url") or "").lower().startswith(mp) for mp in prefixes)
+            ]
+            candidates.sort(
+                key=lambda t: (
+                    str(t.get("status") or "") == "complete",
+                    bool(t.get("active")),
+                    int(t.get("id") or 0),
+                ),
+                reverse=True,
+            )
+
+            for cand in candidates:
+                tid = int(cand["id"])
+                if str(cand.get("status") or "") != "complete":
+                    excluded.add(tid)
+                    continue
+                if self.is_tab_responsive(tid, timeout=probe_timeout):
+                    if activate:
+                        try:
+                            self.dispatch(
+                                "tabs.activate",
+                                {"tabId": tid, "focus_window": bool(focus_window)},
+                                timeout=6.0,
+                            )
+                        except Exception:
+                            pass
+                    try:
+                        self.dispatch(
+                            "indicator.set",
+                            {"tabId": tid, **indicator},
+                            timeout=6.0,
+                        )
+                    except Exception:
+                        pass
+                    ctx = TwinBridgeContext(self)
+                    page = TwinBridgePage(self, tid, initial_url=str(cand.get("url") or target_url))
+                    return ctx, page, False
+                excluded.add(tid)
+
+            # Every existing matching tab was wedged/unresponsive (or none existed): open a clean new tab!
+            if candidates:
+                force_new = True
+
         tab, opened_new = self.ensure_tab(
             target_url,
             match_prefixes=match_prefixes,
             activate=activate,
-            indicator={
-                "serviceName": service_name,
-                "statusText": status_text,
-                "mode": "active",
-            },
+            focus_window=focus_window,
+            indicator=indicator,
+            exclude_tab_ids=excluded or None,
+            force_new=force_new,
         )
         ctx = TwinBridgeContext(self)
         page = TwinBridgePage(self, int(tab["id"]), initial_url=str(tab.get("url") or target_url))
@@ -842,12 +1031,18 @@ class TwinBridgePage:
         except Exception:
             return False
 
-    def evaluate(self, script_or_fn: str, arg: Any = None) -> Any:
+    def is_responsive(self, *, timeout: float = 3.5) -> bool:
+        if self._closed:
+            return False
+        return self.client.is_tab_responsive(self.tab_id, timeout=timeout)
+
+    def evaluate(self, script_or_fn: str, arg: Any = None, *, timeout: float = 45.0) -> Any:
         expr = _js_call_expression(script_or_fn, arg)
         self._debugger_attached = True
         res = self.client.dispatch(
             "cdp.evaluate",
             {"tabId": self.tab_id, "expression": expr, "awaitPromise": True},
+            timeout=timeout,
         )
         return (res or {}).get("value")
 

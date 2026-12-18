@@ -794,6 +794,7 @@ class DaemonCore:
             "forensics": self.db.list_forensics(limit=40),
             "events": self.db.list_events(limit=60),
             "intel": self.detector.get_intel_status(),
+            "twin_bridge": self.twin_bridge.state_summary(),
         }
 
     def doctor(self) -> dict[str, Any]:
@@ -1425,7 +1426,7 @@ def build_http_server(
                 self._send_bytes(html_doc.encode("utf-8"), "text/html; charset=utf-8")
                 return
 
-            if path in ("/assets/logo.png", "/assets/logo.svg"):
+            if path in ("/assets/logo.png", "/assets/logo.svg", "/assets/mokugyo.png", "/assets/mokugyo-mallet.png"):
                 fname = path.rsplit("/", 1)[-1]
                 logo = ASSETS_DIR / fname
                 if logo.exists():
@@ -1614,6 +1615,23 @@ def build_http_server(
                         mcp_id=mcp_q,
                     )
                 self._send_json(out)
+                return
+
+            if path == "/api/v1/browser/windows":
+                browser_q = (qs.get("browser") or [""])[0].strip() or None
+                pdir_q = (qs.get("profile_directory") or [""])[0].strip() or None
+                account_q = (qs.get("account_hint") or qs.get("account") or [""])[0].strip() or None
+                sid_q = (qs.get("session_id") or [""])[0].strip() or None
+                include_tabs_q = (qs.get("include_tabs") or ["true"])[0].strip().lower() not in ("0", "false", "no")
+                self._send_json(
+                    core.twin_bridge.list_browser_windows_and_tabs(
+                        session_id=sid_q,
+                        browser=browser_q,
+                        profile_directory=pdir_q,
+                        account_hint=account_q,
+                        include_tabs=include_tabs_q,
+                    )
+                )
                 return
 
             if path == "/api/v1/twin-bridge/status":
@@ -2059,6 +2077,133 @@ def build_http_server(
                         new_window=bool(body.get("new_window", False)),
                     )
                     self._send_json(res)
+                    return
+
+                if path == "/api/v1/browser/tabs/cleanup":
+                    if not is_loopback_request(self._client_ip(), self.headers):
+                        self._send_json({"error": "Browser tab cleanup is loopback-only."}, status=403)
+                        return
+                    win_raw = body.get("window_id")
+                    win_val = int(win_raw) if win_raw is not None and str(win_raw).strip() != "" else None
+                    res = core.twin_bridge.cleanup_tabs(
+                        session_id=body.get("session_id") or None,
+                        browser=body.get("browser") or None,
+                        profile_directory=body.get("profile_directory") or None,
+                        account_hint=body.get("account_hint") or None,
+                        window_id=win_val,
+                        url_prefix=str(body.get("url_prefix") or ""),
+                        domain=str(body.get("domain") or ""),
+                        deduplicate=bool(body.get("deduplicate", True)),
+                        close_zombies=bool(body.get("close_zombies", False)),
+                        strip_hash=bool(body.get("strip_hash", True)),
+                        strip_query=bool(body.get("strip_query", False)),
+                        preserve_pinned=bool(body.get("preserve_pinned", True)),
+                        preserve_active=bool(body.get("preserve_active", False)),
+                        preserve_controlled=bool(body.get("preserve_controlled", True)),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/browser/windows/close-zombies":
+                    if not is_loopback_request(self._client_ip(), self.headers):
+                        self._send_json({"error": "Closing browser windows is loopback-only."}, status=403)
+                        return
+                    res = core.twin_bridge.close_zombie_windows(
+                        session_id=body.get("session_id") or None,
+                        browser=body.get("browser") or None,
+                        profile_directory=body.get("profile_directory") or None,
+                        account_hint=body.get("account_hint") or None,
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/v1/browser/windows/close":
+                    if not is_loopback_request(self._client_ip(), self.headers):
+                        self._send_json({"error": "Closing browser windows is loopback-only."}, status=403)
+                        return
+                    try:
+                        wid = int(body.get("window_id") or body.get("windowId") or 0)
+                    except (TypeError, ValueError):
+                        wid = 0
+                    if wid <= 0:
+                        self._send_json({"ok": False, "error": "Valid positive window_id is required."}, status=400)
+                        return
+                    code, res = core.twin_bridge.close_browser_window(
+                        wid,
+                        session_id=body.get("session_id") or None,
+                        browser=body.get("browser") or None,
+                        profile_directory=body.get("profile_directory") or None,
+                        account_hint=body.get("account_hint") or None,
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(res, status=code)
+                    return
+
+                if path == "/api/v1/browser/tabs/close":
+                    if not is_loopback_request(self._client_ip(), self.headers):
+                        self._send_json({"error": "Closing browser tabs is loopback-only."}, status=403)
+                        return
+                    try:
+                        tid = int(body.get("tab_id") or body.get("tabId") or 0)
+                    except (TypeError, ValueError):
+                        tid = 0
+                    if tid <= 0:
+                        self._send_json({"ok": False, "error": "Valid positive tab_id is required."}, status=400)
+                        return
+                    code, res = core.twin_bridge.close_browser_tab(
+                        tid,
+                        session_id=body.get("session_id") or None,
+                        browser=body.get("browser") or None,
+                        profile_directory=body.get("profile_directory") or None,
+                        account_hint=body.get("account_hint") or None,
+                    )
+                    self._send_json(res, status=code)
+                    return
+
+                if path == "/api/v1/browser/tabs/activate":
+                    if not is_loopback_request(self._client_ip(), self.headers):
+                        self._send_json({"error": "Activating browser tabs is loopback-only."}, status=403)
+                        return
+                    try:
+                        tid = int(body.get("tab_id") or body.get("tabId") or 0)
+                    except (TypeError, ValueError):
+                        tid = 0
+                    if tid <= 0:
+                        self._send_json({"ok": False, "error": "Valid positive tab_id is required."}, status=400)
+                        return
+                    code, res = core.twin_bridge.activate_browser_tab(
+                        tid,
+                        session_id=body.get("session_id") or None,
+                        browser=body.get("browser") or None,
+                        profile_directory=body.get("profile_directory") or None,
+                        account_hint=body.get("account_hint") or None,
+                        focus_window=bool(body.get("focus_window", True)),
+                    )
+                    self._send_json(res, status=code)
+                    return
+
+                if path == "/api/v1/browser/tabs/release":
+                    if not is_loopback_request(self._client_ip(), self.headers):
+                        self._send_json({"error": "Releasing browser tabs is loopback-only."}, status=403)
+                        return
+                    try:
+                        tid = int(body.get("tab_id") or body.get("tabId") or 0)
+                    except (TypeError, ValueError):
+                        tid = 0
+                    if tid <= 0:
+                        self._send_json({"ok": False, "error": "Valid positive tab_id is required."}, status=400)
+                        return
+                    code, res = core.twin_bridge.release_browser_tab(
+                        tid,
+                        session_id=body.get("session_id") or None,
+                        browser=body.get("browser") or None,
+                        profile_directory=body.get("profile_directory") or None,
+                        account_hint=body.get("account_hint") or None,
+                        keep_debugger=bool(body.get("keep_debugger", False)),
+                    )
+                    self._send_json(res, status=code)
                     return
 
                 if path in (

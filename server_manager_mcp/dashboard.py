@@ -555,6 +555,103 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       white-space: pre-wrap;
       margin: 0;
     }
+    .bw-profile-card {
+      background: linear-gradient(180deg, #101b30, #0c1424);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      display: grid;
+      gap: 12px;
+    }
+    .bw-profile-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .bw-window-card {
+      background: #091220;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 12px;
+      padding: 12px;
+      display: grid;
+      gap: 10px;
+    }
+    .bw-window-card.zombie {
+      border-color: rgba(245, 158, 11, 0.55);
+      background: linear-gradient(180deg, rgba(245, 158, 11, 0.08), #091220);
+    }
+    .bw-window-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .bw-pill-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .bw-tab-url {
+      max-width: 440px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .bw-loader {
+      display: none;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 16px;
+      border-radius: 12px;
+      border: 1px solid rgba(212, 168, 83, 0.35);
+      background: rgba(15, 29, 52, 0.85);
+      font-size: 13px;
+      color: #f6d992;
+    }
+    .bw-loader.visible { display: flex; }
+    .bw-mokugyo-wrap {
+      position: relative;
+      width: 34px;
+      height: 30px;
+      flex: none;
+    }
+    .bw-mokugyo-wrap img.drum { width: 28px; height: 28px; object-fit: contain; }
+    .bw-mokugyo-wrap img.mallet {
+      position: absolute;
+      right: -2px;
+      top: -2px;
+      width: 18px;
+      height: 18px;
+      transform-origin: bottom right;
+      animation: bw-tap 0.75s ease-in-out infinite;
+    }
+    @keyframes bw-tap {
+      0%, 100% { transform: rotate(12deg); }
+      50% { transform: rotate(-20deg); }
+    }
+    .bw-result-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      background: rgba(56, 189, 248, 0.1);
+      font-size: 12.5px;
+    }
+    .bw-result-banner.visible { display: flex; }
+    @media (max-width: 768px) {
+      .bw-tab-url { max-width: 210px; }
+    }
   </style>
 </head>
 <body>
@@ -606,6 +703,9 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       </button>
       <button type="button" role="tab" id="tab-security" aria-selected="false" data-panel="panel-security">
         Roshi's Watch (Keisaku) <span class="tab-badge" id="badge-alerts">0</span>
+      </button>
+      <button type="button" role="tab" id="tab-browser" aria-selected="false" data-panel="panel-browser">
+        Browser Windows &amp; Tabs <span class="tab-badge" id="badge-browser">0</span>
       </button>
       <button type="button" role="tab" id="tab-settings" aria-selected="false" data-panel="panel-settings">
         Settings & Forensics
@@ -994,6 +1094,91 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
         </div>
       </div>
     </section>
+
+    <!-- PANEL 6: BROWSER WINDOWS & TABS (TWIN'S BRIDGE) -->
+    <section id="panel-browser" role="tabpanel" aria-labelledby="tab-browser" hidden="until-found">
+      <div class="panel-inner">
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-label">Paired Bridge Profiles</div>
+            <div class="kpi-val" id="kpi-bw-profiles">0</div>
+            <div class="kpi-sub" id="kpi-bw-profiles-sub">0 streaming live</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Open Windows</div>
+            <div class="kpi-val" id="kpi-bw-windows">0</div>
+            <div class="kpi-sub">Normal &amp; popup windows</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Visible Tabs</div>
+            <div class="kpi-val" id="kpi-bw-tabs">0</div>
+            <div class="kpi-sub" id="kpi-bw-blocked-sub">Domain Blocklist enforced</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Duplicate Tabs</div>
+            <div class="kpi-val" id="kpi-bw-dups" style="color:var(--warn);">0</div>
+            <div class="kpi-sub">Extra matching URLs</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Zombie Windows</div>
+            <div class="kpi-val" id="kpi-bw-zombies" style="color:var(--gold);">0</div>
+            <div class="kpi-sub">Idle roshi.servers.local / blank</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Browser Window &amp; Tab Hygiene</h2>
+            <span class="pill local">TWiN's Bridge Multi-Profile Control</span>
+          </div>
+          <div class="toolbar">
+            <select id="bw-profile-select" aria-label="Filter by browser profile" style="min-width:210px;">
+              <option value="all">All Connected Profiles</option>
+            </select>
+            <input type="search" id="bw-search" placeholder="Filter tabs by title, URL, service, or window ID..." style="flex:1;min-width:220px;" />
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);">
+              <input type="checkbox" id="bw-opt-strip-hash" checked /> Strip #hash
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);">
+              <input type="checkbox" id="bw-opt-keep-pinned" checked /> Keep pinned
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);">
+              <input type="checkbox" id="bw-opt-keep-ctrl" checked /> Keep agent-controlled
+            </label>
+          </div>
+          <div class="toolbar" style="margin-top:10px;">
+            <button type="button" id="btn-bw-refresh">Refresh Windows &amp; Tabs</button>
+            <button type="button" id="btn-bw-preview">Preview Cleanup (Dry Run)</button>
+            <button type="button" class="ok" id="btn-bw-dedupe">Deduplicate Tabs</button>
+            <button type="button" class="gold" id="btn-bw-zombies">Close Zombie Windows</button>
+            <button type="button" class="primary" id="btn-bw-sweep">Full Hygiene Sweep</button>
+          </div>
+          <div id="bw-loader" class="bw-loader" style="margin-top:12px;" role="status" aria-live="polite">
+            <div class="bw-mokugyo-wrap">
+              <img src="/assets/mokugyo.png" alt="Mokugyo" class="drum" />
+              <img src="/assets/mokugyo-mallet.png" alt="" class="mallet" />
+            </div>
+            <span id="bw-loader-msg">Inspecting open windows &amp; tabs across paired Bridge profiles...</span>
+          </div>
+          <div id="bw-action-result" class="bw-result-banner" style="margin-top:12px;">
+            <span id="bw-action-result-msg"></span>
+            <button type="button" class="sm" id="btn-bw-dismiss-result">Dismiss</button>
+          </div>
+        </div>
+
+        <div id="bw-profiles-container" style="display:grid;gap:14px;">
+          <div class="card"><div class="empty">Open this tab or click "Refresh Windows &amp; Tabs" to inspect paired TWiN's Bridge windows cleanly.</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Offline / Idle Paired Browser Profiles</h2>
+            <span class="pill muted" id="bw-disconnected-count">0</span>
+          </div>
+          <div id="bw-disconnected-container" class="empty">None detected.</div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- NATIVE MODAL: REGISTER / EDIT SERVER -->
@@ -1162,6 +1347,11 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       trFilter: 'all',
       seenAlertIds: new Set(),
       activeKeisakuAlertId: null,
+      browserWindows: null,
+      bwProfileFilter: 'all',
+      bwSearch: '',
+      bwLoading: false,
+      bwAutoLoadedOnce: false,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -1240,6 +1430,9 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
           if (active) p.removeAttribute('hidden');
           else p.setAttribute('hidden', 'until-found');
         }
+      }
+      if (tab && tab.id === 'tab-browser' && !state.bwLoading && !state.browserWindows) {
+        void refreshBrowserWindows();
       }
     }
     tabs.forEach((t) => t.addEventListener('click', () => selectTab(t)));
@@ -1330,6 +1523,10 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       $('badge-servers').textContent = servers.length;
       $('badge-ports').textContent = counts.total || 0;
       $('badge-traffic').textContent = traffic.total_connections || 0;
+      const tb = d.twin_bridge || {};
+      $('badge-browser').textContent = state.browserWindows
+        ? (state.browserWindows.summary?.total_tabs ?? 0)
+        : (tb.active_session_count || 0);
       $('badge-alerts').textContent = keisakuOn ? openAlerts.length : 'OFF';
       $('badge-alerts').classList.toggle('alert', keisakuOn && openAlerts.length > 0);
 
@@ -1400,6 +1597,11 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
       renderTraffic(traffic);
       renderSecurity(alerts, d.allowlist || [], d.intel || {});
       renderSettingsAndForensics(d.config || {}, d.forensics || [], d.events || [], osNotif, d.speech_status || {}, d.app_browser || {}, d.hostnames || {}, d.tls || {});
+      if (state.browserWindows) renderBrowserWindows(state.browserWindows);
+      else if (!state.bwAutoLoadedOnce && (d.twin_bridge?.active_session_count || 0) > 0) {
+        state.bwAutoLoadedOnce = true;
+        void refreshBrowserWindows();
+      }
     }
 
     function renderHostingPanel(h) {
@@ -2202,6 +2404,325 @@ _RAW_DASHBOARD_HTML = """<!DOCTYPE html>
     $('server-search').addEventListener('input', () => state.data && renderServers(state.data.servers || [], state.data.scan?.listeners || [], state.data.hosting || {}));
     $('port-search').addEventListener('input', () => state.data && renderPorts(state.data.scan || {}));
     $('traffic-search').addEventListener('input', () => state.data && renderTraffic(state.data.traffic || {}));
+
+    function setBwLoader(visible, msg = '') {
+      state.bwLoading = Boolean(visible);
+      const el = $('bw-loader');
+      if (el) el.classList.toggle('visible', Boolean(visible));
+      if (msg && $('bw-loader-msg')) $('bw-loader-msg').textContent = msg;
+    }
+
+    function showBwResult(msg) {
+      if ($('bw-action-result-msg')) $('bw-action-result-msg').textContent = msg;
+      if ($('bw-action-result')) $('bw-action-result').classList.toggle('visible', Boolean(msg));
+    }
+
+    async function refreshBrowserWindows(quiet = false) {
+      setBwLoader(true, 'Inspecting open windows & tabs across paired Bridge profiles...');
+      try {
+        const res = await api('/api/v1/browser/windows');
+        state.browserWindows = res;
+        renderBrowserWindows(res);
+        if (state.data) {
+          $('badge-browser').textContent = res.summary?.total_tabs ?? 0;
+        }
+      } catch (e) {
+        if (!quiet) showBwResult(`Error refreshing browser windows: ${e.message}`);
+      } finally {
+        setBwLoader(false);
+      }
+    }
+
+    function renderBrowserWindows(data) {
+      if (!data) return;
+      const sum = data.summary || {};
+      const profiles = data.profiles || [];
+      const disc = data.disconnected_paired_profiles || [];
+
+      $('kpi-bw-profiles').textContent = sum.paired_profiles_count ?? profiles.length;
+      $('kpi-bw-profiles-sub').textContent = `${sum.connected_profiles_count ?? 0} live · ${sum.paused_profiles_count ?? 0} paused`;
+      $('kpi-bw-windows').textContent = sum.total_windows ?? 0;
+      $('kpi-bw-tabs').textContent = sum.total_tabs ?? 0;
+      $('kpi-bw-blocked-sub').textContent = (sum.blocked_tabs_hidden || 0) > 0
+        ? `${sum.blocked_tabs_hidden} blocklisted tab(s) hidden`
+        : 'Domain Blocklist enforced';
+      $('kpi-bw-dups').textContent = sum.duplicate_tabs ?? 0;
+      $('kpi-bw-zombies').textContent = sum.zombie_windows ?? 0;
+      $('badge-browser').textContent = sum.total_tabs ?? 0;
+
+      const sel = $('bw-profile-select');
+      const prevVal = state.bwProfileFilter || 'all';
+      sel.innerHTML = `<option value="all">All Connected Profiles (${profiles.length})</option>` +
+        profiles.map((p) => {
+          const label = `${p.browser} · ${p.profile_display_name || p.profile_directory || 'Default'}${p.profile_email ? ' (' + p.profile_email + ')' : ''}`;
+          return `<option value="${esc(p.session_id)}">${esc(label)}</option>`;
+        }).join('');
+      sel.value = [...sel.options].some((o) => o.value === prevVal) ? prevVal : 'all';
+      state.bwProfileFilter = sel.value;
+
+      const q = (state.bwSearch || '').trim().toLowerCase();
+      const visibleProfiles = state.bwProfileFilter === 'all'
+        ? profiles
+        : profiles.filter((p) => p.session_id === state.bwProfileFilter);
+
+      const container = $('bw-profiles-container');
+      if (!visibleProfiles.length) {
+        container.innerHTML = `<div class="card"><div class="empty">No active TWiN's Bridge browser sessions are connected yet. Open a paired Chrome/Edge/Firefox window to inspect and manage its windows &amp; tabs here.</div></div>`;
+      } else {
+        container.innerHTML = visibleProfiles.map((p) => {
+          const profTitle = `${p.browser || 'browser'} — ${p.profile_display_name || p.profile_directory || 'Default'}`;
+          const profMeta = [
+            p.profile_directory ? `dir: ${p.profile_directory}` : '',
+            p.profile_email ? p.profile_email : '',
+            p.version ? `v${p.version}` : '',
+            p.fallback_mode ? `compat: ${p.fallback_mode}` : '',
+          ].filter(Boolean).join(' · ');
+
+          if (!p.ok) {
+            return `
+              <div class="bw-profile-card">
+                <div class="bw-profile-head">
+                  <div>
+                    <strong>${esc(profTitle)}</strong>
+                    <div class="mono muted" style="font-size:11.5px;">${esc(profMeta)}</div>
+                  </div>
+                  <span class="pill ${p.paused ? 'intranet' : 'muted'}">${esc(p.error_code || 'OFFLINE')}</span>
+                </div>
+                <div class="empty" style="padding:4px 0;">${esc(p.error || 'Profile unavailable')}</div>
+              </div>
+            `;
+          }
+
+          const wins = p.windows || [];
+          const filteredWins = wins.map((w) => {
+            const wtabs = (w.tabs || []).filter((t) => {
+              if (!q) return true;
+              const hay = `${w.id} ${t.id} ${t.title || ''} ${t.url || ''} ${t.controlledService || ''}`.toLowerCase();
+              return hay.includes(q);
+            });
+            if (q && wtabs.length === 0 && !String(w.id).includes(q)) return null;
+            return { ...w, tabs: wtabs };
+          }).filter(Boolean);
+
+          return `
+            <div class="bw-profile-card">
+              <div class="bw-profile-head">
+                <div>
+                  <strong>${esc(profTitle)}</strong>
+                  <div class="mono muted" style="font-size:11.5px;">${esc(profMeta)}</div>
+                </div>
+                <div class="toolbar">
+                  <span class="pill local">${p.window_count} win · ${p.tab_count} tabs</span>
+                  ${p.duplicate_tab_count > 0 ? `<span class="pill intranet">${p.duplicate_tab_count} dup(s)</span>` : ''}
+                  ${p.zombie_window_count > 0 ? `<span class="pill alert">${p.zombie_window_count} zombie</span>` : ''}
+                  <button type="button" class="sm ok" data-bw-action="dedupe-profile" data-session-id="${esc(p.session_id)}">Deduplicate Profile</button>
+                  <button type="button" class="sm gold" data-bw-action="zombies-profile" data-session-id="${esc(p.session_id)}">Close Zombies</button>
+                </div>
+              </div>
+              ${filteredWins.length ? filteredWins.map((w) => `
+                <div class="bw-window-card ${w.isZombieCandidate ? 'zombie' : ''}">
+                  <div class="bw-window-head">
+                    <div class="bw-pill-row">
+                      <span class="mono" style="font-weight:700;">Window #${esc(w.id)}</span>
+                      <span class="pill muted">${esc(w.type || 'normal')} · ${esc(w.state || 'normal')}</span>
+                      ${w.focused ? `<span class="pill local">FOCUSED</span>` : ''}
+                      ${w.incognito ? `<span class="pill internet">INCOGNITO</span>` : ''}
+                      ${w.isZombieCandidate ? `<span class="pill intranet" title="Single-tab roshi.servers.local or blank leftover window">ZOMBIE CANDIDATE</span>` : ''}
+                      ${w.blockedTabCount > 0 ? `<span class="pill internet">${w.blockedTabCount} blocked tab(s) hidden</span>` : ''}
+                    </div>
+                    <div class="toolbar">
+                      <button type="button" class="sm danger" data-bw-action="close-window" data-session-id="${esc(p.session_id)}" data-window-id="${esc(w.id)}"
+                        ${w.blockedTabCount > 0 ? 'disabled title="Window contains Domain Blocklist tabs"' : ''}>Close Window</button>
+                    </div>
+                  </div>
+                  <div tabindex="0" role="region" aria-label="Window ${esc(w.id)} tabs" class="table-wrapper" style="max-block-size:280px;">
+                    <table>
+                      <thead><tr><th>Tab</th><th>Title &amp; URL</th><th>Flags</th><th>Actions</th></tr></thead>
+                      <tbody>
+                        ${(w.tabs || []).map((t) => `
+                          <tr>
+                            <td class="mono">#${esc(t.id)}</td>
+                            <td>
+                              <div style="font-weight:600;">${esc(t.title || '(Untitled Tab)')}</div>
+                              <div class="bw-tab-url" title="${esc(t.url)}">${esc(t.url)}</div>
+                            </td>
+                            <td>
+                              <div class="bw-pill-row">
+                                ${t.active ? `<span class="pill local">ACTIVE</span>` : ''}
+                                ${t.pinned ? `<span class="pill gold">PINNED</span>` : ''}
+                                ${t.isDuplicate ? `<span class="pill intranet">DUP</span>` : ''}
+                                ${t.controlled ? `<span class="pill local">${esc(t.controlledService || 'Agent Active')}</span>` : ''}
+                                ${!t.active && !t.pinned && !t.isDuplicate && !t.controlled ? `<span class="pill muted">${esc(t.status || 'idle')}</span>` : ''}
+                              </div>
+                            </td>
+                            <td>
+                              <div class="toolbar">
+                                <button type="button" class="sm" data-bw-action="activate-tab" data-session-id="${esc(p.session_id)}" data-tab-id="${esc(t.id)}">Focus</button>
+                                ${t.controlled ? `<button type="button" class="sm" data-bw-action="release-tab" data-session-id="${esc(p.session_id)}" data-tab-id="${esc(t.id)}">Release</button>` : ''}
+                                <button type="button" class="sm danger" data-bw-action="close-tab" data-session-id="${esc(p.session_id)}" data-tab-id="${esc(t.id)}">Close</button>
+                              </div>
+                            </td>
+                          </tr>
+                        `).join('') || '<tr><td colspan="4" class="empty">No matching tabs in this window.</td></tr>'}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              `).join('') : '<div class="empty">No windows match the current search filter.</div>'}
+            </div>
+          `;
+        }).join('');
+      }
+
+      $('bw-disconnected-count').textContent = disc.length;
+      if (!disc.length) {
+        $('bw-disconnected-container').innerHTML = `<div class="empty">All discovered TWiN's Bridge profiles are connected above.</div>`;
+      } else {
+        $('bw-disconnected-container').innerHTML = `<div style="display:flex;gap:8px;flex-wrap:wrap;padding:6px 0;">` +
+          disc.map((d) => `<span class="pill muted">${esc(d.browser)} · ${esc(d.profile_directory)} (${esc(String(d.extension_id || '').slice(0, 8))}…)</span>`).join('') +
+          `</div>`;
+      }
+    }
+
+    function getBwCleanupOpts(extra = {}) {
+      const targetSid = state.bwProfileFilter && state.bwProfileFilter !== 'all' ? state.bwProfileFilter : '';
+      return {
+        session_id: targetSid || undefined,
+        strip_hash: Boolean($('bw-opt-strip-hash')?.checked),
+        preserve_pinned: Boolean($('bw-opt-keep-pinned')?.checked),
+        preserve_controlled: Boolean($('bw-opt-keep-ctrl')?.checked),
+        ...extra,
+      };
+    }
+
+    $('bw-profile-select').addEventListener('change', (e) => {
+      state.bwProfileFilter = e.target.value || 'all';
+      if (state.browserWindows) renderBrowserWindows(state.browserWindows);
+    });
+    $('bw-search').addEventListener('input', (e) => {
+      state.bwSearch = e.target.value || '';
+      if (state.browserWindows) renderBrowserWindows(state.browserWindows);
+    });
+    $('btn-bw-dismiss-result').addEventListener('click', () => showBwResult(''));
+    $('btn-bw-refresh').addEventListener('click', () => void refreshBrowserWindows());
+
+    $('btn-bw-preview').addEventListener('click', async () => {
+      setBwLoader(true, 'Previewing duplicate tabs & zombie windows (dry run)...');
+      try {
+        const res = await api('/api/v1/browser/tabs/cleanup', {
+          method: 'POST',
+          body: JSON.stringify(getBwCleanupOpts({ deduplicate: true, close_zombies: true, dry_run: true })),
+        });
+        const dupPlan = res.deduplicated_would_close_count || 0;
+        const zomPlan = res.zombie_cleanup?.would_close_windows_count || 0;
+        showBwResult(`Dry Run Preview: ${dupPlan} duplicate tab(s) and ${zomPlan} zombie window(s) would be closed (${res.skipped_count || 0} pinned/controlled skipped).`);
+      } catch (e) { showBwResult(`Preview failed: ${e.message}`); }
+      finally { setBwLoader(false); }
+    });
+
+    $('btn-bw-dedupe').addEventListener('click', async () => {
+      setBwLoader(true, 'Deduplicating open browser tabs...');
+      try {
+        const res = await api('/api/v1/browser/tabs/cleanup', {
+          method: 'POST',
+          body: JSON.stringify(getBwCleanupOpts({ deduplicate: true, close_zombies: false, dry_run: false })),
+        });
+        showBwResult(`Closed ${res.deduplicated_closed_count || 0} duplicate tab(s) (${res.skipped_count || 0} pinned/controlled preserved).`);
+        await refreshBrowserWindows(true);
+      } catch (e) { showBwResult(`Deduplicate failed: ${e.message}`); setBwLoader(false); }
+    });
+
+    $('btn-bw-zombies').addEventListener('click', async () => {
+      setBwLoader(true, 'Closing single-tab zombie windows...');
+      try {
+        const res = await api('/api/v1/browser/windows/close-zombies', {
+          method: 'POST',
+          body: JSON.stringify(getBwCleanupOpts({ dry_run: false })),
+        });
+        showBwResult(`Closed ${res.closed_windows_count || 0} zombie window(s) (${res.protected_last_windows_count || 0} final window(s) preserved).`);
+        await refreshBrowserWindows(true);
+      } catch (e) { showBwResult(`Zombie cleanup failed: ${e.message}`); setBwLoader(false); }
+    });
+
+    $('btn-bw-sweep').addEventListener('click', async () => {
+      setBwLoader(true, 'Running full duplicate & zombie window hygiene sweep...');
+      try {
+        const res = await api('/api/v1/browser/tabs/cleanup', {
+          method: 'POST',
+          body: JSON.stringify(getBwCleanupOpts({ deduplicate: true, close_zombies: true, dry_run: false })),
+        });
+        const zClosed = res.zombie_cleanup?.closed_windows_count || 0;
+        showBwResult(`Full Sweep complete: closed ${res.deduplicated_closed_count || 0} duplicate tab(s) and ${zClosed} zombie window(s).`);
+        await refreshBrowserWindows(true);
+      } catch (e) { showBwResult(`Sweep failed: ${e.message}`); setBwLoader(false); }
+    });
+
+    $('bw-profiles-container').addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('button[data-bw-action]');
+      if (!btn) return;
+      const act = btn.dataset.bwAction;
+      const sessionId = btn.dataset.sessionId || '';
+      const windowId = Number(btn.dataset.windowId || 0);
+      const tabId = Number(btn.dataset.tabId || 0);
+      try {
+        if (act === 'dedupe-profile') {
+          setBwLoader(true, 'Deduplicating profile tabs...');
+          const res = await api('/api/v1/browser/tabs/cleanup', {
+            method: 'POST',
+            body: JSON.stringify(getBwCleanupOpts({ session_id: sessionId, deduplicate: true, close_zombies: false, dry_run: false })),
+          });
+          showBwResult(`Profile deduplication closed ${res.deduplicated_closed_count || 0} tab(s).`);
+          await refreshBrowserWindows(true);
+        } else if (act === 'zombies-profile') {
+          setBwLoader(true, 'Closing zombie windows on profile...');
+          const res = await api('/api/v1/browser/windows/close-zombies', {
+            method: 'POST',
+            body: JSON.stringify({ session_id: sessionId, dry_run: false }),
+          });
+          showBwResult(`Closed ${res.closed_windows_count || 0} zombie window(s) on profile.`);
+          await refreshBrowserWindows(true);
+        } else if (act === 'close-window' && windowId > 0) {
+          const res = await api('/api/v1/browser/windows/close', {
+            method: 'POST',
+            body: JSON.stringify({ session_id: sessionId, window_id: windowId, dry_run: false }),
+          });
+          const rp = res.result || {};
+          if (rp.last_window_protected) {
+            showBwResult(`Protected Window #${windowId}: cannot close a profile's very last remaining window.`);
+          } else {
+            showBwResult(`Window #${windowId} ${rp.closed ? 'closed' : (rp.reason || 'unchanged')}.`);
+          }
+          await refreshBrowserWindows(true);
+        } else if (act === 'close-tab' && tabId > 0) {
+          const res = await api('/api/v1/browser/tabs/close', {
+            method: 'POST',
+            body: JSON.stringify({ session_id: sessionId, tab_id: tabId }),
+          });
+          const rp = res.result || {};
+          showBwResult(rp.navigated_safe
+            ? `Tab #${tabId} is the profile's last remaining tab — navigated safely instead of exiting browser.`
+            : `Tab #${tabId} ${rp.closed ? 'closed' : (rp.reason || 'unchanged')}.`);
+          await refreshBrowserWindows(true);
+        } else if (act === 'activate-tab' && tabId > 0) {
+          await api('/api/v1/browser/tabs/activate', {
+            method: 'POST',
+            body: JSON.stringify({ session_id: sessionId, tab_id: tabId, focus_window: true }),
+          });
+          showBwResult(`Focused Tab #${tabId}.`);
+          await refreshBrowserWindows(true);
+        } else if (act === 'release-tab' && tabId > 0) {
+          await api('/api/v1/browser/tabs/release', {
+            method: 'POST',
+            body: JSON.stringify({ session_id: sessionId, tab_id: tabId }),
+          });
+          showBwResult(`Released agent control badge on Tab #${tabId}.`);
+          await refreshBrowserWindows(true);
+        }
+      } catch (e) {
+        showBwResult(`Action failed: ${e.message}`);
+        setBwLoader(false);
+      }
+    });
 
     async function refreshNow() {
       const d = await api('/api/v1/state');

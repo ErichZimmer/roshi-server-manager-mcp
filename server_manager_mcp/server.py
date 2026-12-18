@@ -405,6 +405,17 @@ def manage_twin_bridge(
                 },
             )
         )
+    if act in ("windows", "tabs"):
+        wparams: dict[str, Any] = {}
+        if browser:
+            wparams["browser"] = browser
+        if profile_directory:
+            wparams["profile_directory"] = profile_directory
+        if account_hint:
+            wparams["account_hint"] = account_hint
+        if session_id:
+            wparams["session_id"] = session_id
+        return _fmt(_client().get("/api/v1/browser/windows", params=wparams or None))
     params = {}
     if browser:
         params["browser"] = browser
@@ -413,6 +424,94 @@ def manage_twin_bridge(
     if account_hint:
         params["account_hint"] = account_hint
     return _fmt(_client().get("/api/v1/twin-bridge/status", params=params or None))
+
+
+@mcp.tool()
+def list_browser_windows(
+    browser: str = "",
+    profile_directory: str = "",
+    account_hint: str = "",
+    session_id: str = "",
+    include_tabs: bool = True,
+) -> str:
+    """List open browser windows, tabs, duplicate tabs, and zombie single-tab windows across paired TWiN's Bridge profiles (Domain Blocklist filtered)."""
+    params: dict[str, Any] = {"include_tabs": "true" if include_tabs else "false"}
+    if browser:
+        params["browser"] = browser
+    if profile_directory:
+        params["profile_directory"] = profile_directory
+    if account_hint:
+        params["account_hint"] = account_hint
+    if session_id:
+        params["session_id"] = session_id
+    return _fmt(_client().get("/api/v1/browser/windows", params=params))
+
+
+@mcp.tool()
+def cleanup_tabs(
+    browser: str = "",
+    profile_directory: str = "",
+    account_hint: str = "",
+    session_id: str = "",
+    window_id: int | None = None,
+    url_prefix: str = "",
+    domain: str = "",
+    deduplicate: bool = True,
+    close_zombies: bool = False,
+    strip_hash: bool = True,
+    strip_query: bool = False,
+    preserve_pinned: bool = True,
+    preserve_active: bool = False,
+    preserve_controlled: bool = True,
+    dry_run: bool = True,
+) -> str:
+    """Deduplicate open tabs (and optionally close zombie single-tab windows) across paired TWiN's Bridge browser profiles while preserving pinned tabs, active/controlled tabs, and each profile's last remaining tab. Defaults to dry_run=True; set dry_run=False to close planned tabs."""
+    payload: dict[str, Any] = {
+        "deduplicate": deduplicate,
+        "close_zombies": close_zombies,
+        "strip_hash": strip_hash,
+        "strip_query": strip_query,
+        "preserve_pinned": preserve_pinned,
+        "preserve_active": preserve_active,
+        "preserve_controlled": preserve_controlled,
+        "dry_run": dry_run,
+    }
+    if browser:
+        payload["browser"] = browser
+    if profile_directory:
+        payload["profile_directory"] = profile_directory
+    if account_hint:
+        payload["account_hint"] = account_hint
+    if session_id:
+        payload["session_id"] = session_id
+    if window_id is not None:
+        payload["window_id"] = window_id
+    if url_prefix:
+        payload["url_prefix"] = url_prefix
+    if domain:
+        payload["domain"] = domain
+    return _fmt(_client().post("/api/v1/browser/tabs/cleanup", payload, timeout=30.0))
+
+
+@mcp.tool()
+def close_zombie_windows(
+    browser: str = "",
+    profile_directory: str = "",
+    account_hint: str = "",
+    session_id: str = "",
+    dry_run: bool = True,
+) -> str:
+    """Close leftover single-tab zombie windows (blank, new-tab, or idle https://roshi.servers.local/ windows) across paired TWiN's Bridge profiles while always preserving at least one open window per profile. Defaults to dry_run=True; set dry_run=False to close."""
+    payload: dict[str, Any] = {"dry_run": dry_run}
+    if browser:
+        payload["browser"] = browser
+    if profile_directory:
+        payload["profile_directory"] = profile_directory
+    if account_hint:
+        payload["account_hint"] = account_hint
+    if session_id:
+        payload["session_id"] = session_id
+    return _fmt(_client().post("/api/v1/browser/windows/close-zombies", payload, timeout=25.0))
 
 
 @mcp.tool()

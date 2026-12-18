@@ -20,6 +20,7 @@ import secrets
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,6 +36,76 @@ NATIVE_HOST_NAME = "com.twin.roshi_bridge"
 FIREFOX_EXTENSION_ID = "twin-bridge@roshi.local"
 TARGET_EXTENSION_NAME = "TWiN's Bridge"
 _EXT_ID_RE = re.compile(r"^[a-p]{32}$")
+_ZOMBIE_HOSTNAMES = {"roshi.servers.local", "roshi.servers.localhost"}
+
+
+def _is_zombie_window_tab_url(raw_url: str) -> bool:
+    u = str(raw_url or "").strip().lower()
+    if not u or u in (
+        "about:blank",
+        "about:newtab",
+        "chrome://newtab/",
+        "chrome://new-tab-page/",
+        "edge://newtab/",
+    ):
+        return True
+    try:
+        parsed = urllib.parse.urlparse(u)
+    except Exception:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if host in _ZOMBIE_HOSTNAMES:
+        path = parsed.path or "/"
+        return path in ("", "/") and not parsed.query
+    return False
+
+
+def _canonical_dedupe_url(
+    raw_url: str,
+    *,
+    strip_hash: bool = True,
+    strip_query: bool = False,
+) -> str:
+    text = str(raw_url or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(text)
+    except Exception:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        netloc = f"[{host}]" if ":" in host else host
+    elif port:
+        netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    else:
+        netloc = f"[{host}]" if ":" in host else host
+    if parsed.username:
+        auth_part = urllib.parse.quote(parsed.username)
+        if parsed.password:
+            auth_part = f"{auth_part}:{urllib.parse.quote(parsed.password)}"
+        netloc = f"{auth_part}@{netloc}"
+    return urllib.parse.urlunparse(
+        (
+            scheme,
+            netloc,
+            parsed.path or "/",
+            parsed.params,
+            "" if strip_query else parsed.query,
+            "" if strip_hash else parsed.fragment,
+        )
+    )
+
+
+def _is_unsupported_bridge_action(res: dict[str, Any] | None) -> bool:
+    if not isinstance(res, dict):
+        return False
+    msg = str(res.get("error") or "").lower()
+    return "unsupported twin's bridge action" in msg or "unsupported twin’s bridge action" in msg
 
 
 def get_twin_bridge_auth_path() -> Path:
@@ -821,4 +892,803 @@ class TwinBridgeHub:
             "matching_session": matched,
             "discovered_extensions": discovered_exts,
             "recent_activity": recent,
+        }
+
+    def state_summary(self) -> dict[str, Any]:
+        """Lightweight session summary safe for SSE state snapshots (zero disk I/O)."""
+        with self._lock:
+            sessions = [s.safe_dict() for s in self._sessions.values()]
+        active = [s for s in sessions if not s.get("paused") and s.get("sse_connected")]
+        return {
+            "session_count": len(sessions),
+            "active_session_count": len(active),
+            "sessions": sessions,
+        }
+
+    def _select_target_sessions(
+        self,
+        *,
+        session_id: str | None = None,
+        browser: str | None = None,
+        profile_directory: str | None = None,
+        account_hint: str | None = None,
+    ) -> list[BridgeSession]:
+        with self._lock:
+            all_sessions = list(self._sessions.values())
+
+        if session_id:
+            return [s for s in all_sessions if s.session_id == session_id]
+
+        bid = (browser or "").strip().lower()
+        pdir = (profile_directory or "").strip().lower()
+        if not pdir and account_hint:
+            try:
+                resolved = resolve_profile_for_account(
+                    account_hint=account_hint,
+                    browser_id=bid or "chrome",
+                )
+                if resolved.get("resolved") and resolved.get("profile_directory"):
+                    pdir = str(resolved["profile_directory"]).strip().lower()
+                    if not bid and resolved.get("browser"):
+                        bid = str(resolved["browser"]).strip().lower()
+            except Exception:
+                pass
+
+        matched: list[BridgeSession] = []
+        hint_low = (account_hint or "").strip().lower()
+        for s in all_sessions:
+            if bid and s.browser.lower() != bid:
+                continue
+            if pdir and s.profile_directory.lower() != pdir:
+                continue
+            if hint_low and "@" in hint_low and not pdir:
+                if s.profile_email.strip().lower() != hint_low:
+                    continue
+            matched.append(s)
+
+        matched.sort(
+            key=lambda s: (
+                s.active_streams > 0 and not s.paused,
+                not s.paused,
+                s.browser.lower(),
+                s.profile_directory.lower(),
+                s.session_id,
+            ),
+            reverse=True,
+        )
+        return matched
+
+    @staticmethod
+    def _group_tabs_into_windows(
+        tabs: list[dict[str, Any]],
+        *,
+        controlled_tabs: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        ctrl_map = {
+            int(t["tabId"]): t
+            for t in (controlled_tabs or [])
+            if isinstance(t, dict) and t.get("tabId")
+        }
+        grouped: dict[int, list[dict[str, Any]]] = {}
+        for t in tabs:
+            if not isinstance(t, dict) or not t.get("id"):
+                continue
+            wid = int(t.get("windowId") or 1)
+            tid = int(t["id"])
+            ctrl = ctrl_map.get(tid)
+            tab_item = {
+                "id": tid,
+                "windowId": wid,
+                "url": str(t.get("url") or ""),
+                "title": str(t.get("title") or ""),
+                "active": bool(t.get("active")),
+                "pinned": bool(t.get("pinned")),
+                "index": int(t.get("index") or 0),
+                "incognito": bool(t.get("incognito")),
+                "status": str(t.get("status") or ""),
+                "controlled": bool(ctrl),
+                "controlledService": str((ctrl or {}).get("serviceName") or (ctrl or {}).get("mcpId") or ""),
+                "controlledMode": str((ctrl or {}).get("mode") or ""),
+            }
+            grouped.setdefault(wid, []).append(tab_item)
+
+        windows: list[dict[str, Any]] = []
+        for wid, wtabs in sorted(grouped.items()):
+            wtabs.sort(key=lambda item: (item.get("index", 0), item["id"]))
+            is_zombie = len(wtabs) == 1 and _is_zombie_window_tab_url(wtabs[0].get("url", ""))
+            windows.append(
+                {
+                    "id": wid,
+                    "focused": any(t["active"] for t in wtabs) and len(grouped) == 1,
+                    "state": "normal",
+                    "type": "normal",
+                    "incognito": any(t["incognito"] for t in wtabs),
+                    "alwaysOnTop": False,
+                    "tabCount": len(wtabs),
+                    "visibleTabCount": len(wtabs),
+                    "blockedTabCount": 0,
+                    "isZombieCandidate": is_zombie,
+                    "tabs": wtabs,
+                }
+            )
+        return windows
+
+    @staticmethod
+    def _annotate_profile_windows(
+        windows: list[dict[str, Any]],
+        *,
+        include_tabs: bool = True,
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """Count canonical duplicate tabs and zombie windows across a profile's windows."""
+        url_counts: dict[str, int] = {}
+        for w in windows:
+            for t in w.get("tabs") or []:
+                canon = _canonical_dedupe_url(str(t.get("url") or ""), strip_hash=True, strip_query=False)
+                if canon:
+                    url_counts[canon] = url_counts.get(canon, 0) + 1
+
+        dup_extra_count = sum(max(0, c - 1) for c in url_counts.values())
+        zombie_count = 0
+        normalized_windows: list[dict[str, Any]] = []
+        for w in windows:
+            raw_tabs = list(w.get("tabs") or [])
+            tabs_out: list[dict[str, Any]] = []
+            for t in raw_tabs:
+                canon = _canonical_dedupe_url(str(t.get("url") or ""), strip_hash=True, strip_query=False)
+                t_copy = dict(t)
+                t_copy["isDuplicate"] = bool(canon and url_counts.get(canon, 0) > 1)
+                tabs_out.append(t_copy)
+            raw_count = int(w.get("tabCount") if w.get("tabCount") is not None else len(raw_tabs))
+            blocked_count = int(w.get("blockedTabCount") or 0)
+            is_zombie = bool(
+                w.get("isZombieCandidate")
+                if "isZombieCandidate" in w
+                else (raw_count == 1 and blocked_count == 0 and len(tabs_out) == 1 and _is_zombie_window_tab_url(tabs_out[0].get("url", "")))
+            )
+            if is_zombie:
+                zombie_count += 1
+            win_out = {
+                "id": int(w.get("id") or 0),
+                "focused": bool(w.get("focused")),
+                "state": str(w.get("state") or "normal"),
+                "type": str(w.get("type") or "normal"),
+                "incognito": bool(w.get("incognito")),
+                "alwaysOnTop": bool(w.get("alwaysOnTop")),
+                "top": w.get("top"),
+                "left": w.get("left"),
+                "width": w.get("width"),
+                "height": w.get("height"),
+                "tabCount": raw_count,
+                "visibleTabCount": int(w.get("visibleTabCount") if w.get("visibleTabCount") is not None else len(tabs_out)),
+                "blockedTabCount": blocked_count,
+                "isZombieCandidate": is_zombie,
+                "tabs": tabs_out if include_tabs else [],
+            }
+            normalized_windows.append(win_out)
+        return normalized_windows, dup_extra_count, zombie_count
+
+    def list_browser_windows_and_tabs(
+        self,
+        *,
+        session_id: str | None = None,
+        browser: str | None = None,
+        profile_directory: str | None = None,
+        account_hint: str | None = None,
+        include_tabs: bool = True,
+        timeout: float = 12.0,
+    ) -> dict[str, Any]:
+        targets = self._select_target_sessions(
+            session_id=session_id,
+            browser=browser,
+            profile_directory=profile_directory,
+            account_hint=account_hint,
+        )
+        profiles_out: list[dict[str, Any]] = []
+        total_windows = 0
+        total_tabs = 0
+        total_duplicates = 0
+        total_zombies = 0
+        total_blocked = 0
+        connected_profiles = 0
+        paused_profiles = 0
+
+        for sess in targets:
+            sdict = sess.safe_dict()
+            profile_entry: dict[str, Any] = {
+                "session_id": sess.session_id,
+                "browser": sess.browser,
+                "version": sess.version,
+                "extension_id": sess.extension_id,
+                "profile_directory": sess.profile_directory or "Default",
+                "profile_display_name": sess.profile_display_name,
+                "profile_email": sess.profile_email,
+                "paused": bool(sess.paused),
+                "sse_connected": sess.active_streams > 0,
+                "controlled_tabs_count": len(sess.controlled_tabs or []),
+                "ok": False,
+                "fallback_mode": "",
+                "error": "",
+                "windows": [],
+                "window_count": 0,
+                "tab_count": 0,
+                "duplicate_tab_count": 0,
+                "zombie_window_count": 0,
+                "blocked_tab_count": 0,
+            }
+            if sess.paused:
+                paused_profiles += 1
+                profile_entry["error"] = "TWiN's Bridge is paused on this profile."
+                profile_entry["error_code"] = "BRIDGE_PAUSED"
+                profiles_out.append(profile_entry)
+                continue
+            if sess.active_streams <= 0:
+                profile_entry["error"] = "No live SSE command stream attached yet."
+                profile_entry["error_code"] = "NO_SSE_STREAM"
+                profiles_out.append(profile_entry)
+                continue
+
+            code, res = self.dispatch_command(
+                "windows.list",
+                {"include_tabs": True},
+                session_id=sess.session_id,
+                mcp_id="roshi-server-manager-mcp",
+                timeout=timeout,
+            )
+            raw_windows: list[dict[str, Any]] = []
+            blocked_count = 0
+            if code == 200 and res.get("ok"):
+                payload = res.get("result") or {}
+                raw_windows = list(payload.get("windows") or [])
+                blocked_count = int(payload.get("blocked_tab_count") or 0)
+                profile_entry["ok"] = True
+            elif _is_unsupported_bridge_action(res):
+                code2, res2 = self.dispatch_command(
+                    "tabs.list",
+                    {},
+                    session_id=sess.session_id,
+                    mcp_id="roshi-server-manager-mcp",
+                    timeout=timeout,
+                )
+                if code2 == 200 and res2.get("ok"):
+                    raw_tabs = list((res2.get("result") or {}).get("tabs") or [])
+                    raw_windows = self._group_tabs_into_windows(raw_tabs, controlled_tabs=sdict["controlled_tabs"])
+                    profile_entry["ok"] = True
+                    profile_entry["fallback_mode"] = "tabs.list"
+                else:
+                    profile_entry["error"] = str(res2.get("error") or "Failed to list tabs.")
+                    profile_entry["error_code"] = str(res2.get("error_code") or "BRIDGE_ERROR")
+                    profiles_out.append(profile_entry)
+                    continue
+            else:
+                profile_entry["error"] = str(res.get("error") or "Failed to list browser windows.")
+                profile_entry["error_code"] = str(res.get("error_code") or "BRIDGE_ERROR")
+                profiles_out.append(profile_entry)
+                continue
+
+            connected_profiles += 1
+            norm_windows, dup_count, zombie_count = self._annotate_profile_windows(
+                raw_windows,
+                include_tabs=include_tabs,
+            )
+            tab_sum = sum(w["visibleTabCount"] for w in norm_windows)
+            profile_entry["windows"] = norm_windows
+            profile_entry["window_count"] = len(norm_windows)
+            profile_entry["tab_count"] = tab_sum
+            profile_entry["duplicate_tab_count"] = dup_count
+            profile_entry["zombie_window_count"] = zombie_count
+            profile_entry["blocked_tab_count"] = blocked_count
+            profiles_out.append(profile_entry)
+
+            total_windows += len(norm_windows)
+            total_tabs += tab_sum
+            total_duplicates += dup_count
+            total_zombies += zombie_count
+            total_blocked += blocked_count
+
+        discovered_exts = scan_installed_twin_bridge_extensions()
+        connected_keys = {
+            (str(p["browser"]).lower(), str(p["profile_directory"]).lower())
+            for p in profiles_out
+        }
+        disconnected_paired = [
+            d
+            for d in discovered_exts
+            if (str(d.get("browser") or "").lower(), str(d.get("profile_directory") or "").lower()) not in connected_keys
+        ]
+
+        return {
+            "ok": True,
+            "summary": {
+                "paired_profiles_count": len(profiles_out) + len(disconnected_paired),
+                "connected_profiles_count": connected_profiles,
+                "paused_profiles_count": paused_profiles,
+                "disconnected_paired_count": len(disconnected_paired),
+                "total_windows": total_windows,
+                "total_tabs": total_tabs,
+                "duplicate_tabs": total_duplicates,
+                "zombie_windows": total_zombies,
+                "blocked_tabs_hidden": total_blocked,
+            },
+            "profiles": profiles_out,
+            "disconnected_paired_profiles": disconnected_paired,
+        }
+
+    def close_browser_window(
+        self,
+        window_id: int,
+        *,
+        session_id: str | None = None,
+        browser: str | None = None,
+        profile_directory: str | None = None,
+        account_hint: str | None = None,
+        dry_run: bool = False,
+        timeout: float = 15.0,
+    ) -> tuple[int, dict[str, Any]]:
+        wid = int(window_id)
+        code, res = self.dispatch_command(
+            "windows.close",
+            {"windowId": wid, "dry_run": bool(dry_run)},
+            session_id=session_id,
+            browser=browser,
+            profile_directory=profile_directory,
+            account_hint=account_hint,
+            mcp_id="roshi-server-manager-mcp",
+            timeout=timeout,
+        )
+        if code == 200 or not _is_unsupported_bridge_action(res):
+            return code, res
+
+        # Graceful fallback for older TWiN's Bridge v1.0.0 sessions using tabs.list + tabs.close
+        code2, res2 = self.dispatch_command(
+            "tabs.list",
+            {},
+            session_id=session_id,
+            browser=browser,
+            profile_directory=profile_directory,
+            account_hint=account_hint,
+            mcp_id="roshi-server-manager-mcp",
+            timeout=timeout,
+        )
+        if code2 != 200:
+            return code2, res2
+        all_tabs = list((res2.get("result") or {}).get("tabs") or [])
+        win_tabs = [t for t in all_tabs if int(t.get("windowId") or 0) == wid]
+        other_win_ids = {int(t.get("windowId") or 0) for t in all_tabs if int(t.get("windowId") or 0) != wid}
+        if not win_tabs:
+            return 200, {"ok": True, "result": {"closed": False, "reason": "already_closed", "windowId": wid, "fallback_mode": "tabs.list"}}
+        if not other_win_ids:
+            return 200, {"ok": True, "result": {"closed": False, "last_window_protected": True, "windowId": wid, "fallback_mode": "tabs.list"}}
+        if dry_run:
+            return 200, {
+                "ok": True,
+                "result": {"dry_run": True, "would_close": True, "windowId": wid, "tabCount": len(win_tabs), "fallback_mode": "tabs.list"},
+            }
+        closed_ids: list[int] = []
+        for t in win_tabs:
+            tid = int(t["id"])
+            tc, tr = self.dispatch_command(
+                "tabs.close",
+                {"tabId": tid},
+                session_id=res2.get("session_id") or session_id,
+                mcp_id="roshi-server-manager-mcp",
+                timeout=timeout,
+            )
+            if tc == 200 and (tr.get("result") or {}).get("closed"):
+                closed_ids.append(tid)
+        return 200, {
+            "ok": True,
+            "session_id": res2.get("session_id") or session_id,
+            "result": {"closed": bool(closed_ids), "windowId": wid, "closed_tab_ids": closed_ids, "fallback_mode": "tabs.list"},
+        }
+
+    def close_browser_tab(
+        self,
+        tab_id: int,
+        *,
+        session_id: str | None = None,
+        browser: str | None = None,
+        profile_directory: str | None = None,
+        account_hint: str | None = None,
+        timeout: float = 15.0,
+    ) -> tuple[int, dict[str, Any]]:
+        return self.dispatch_command(
+            "tabs.close",
+            {"tabId": int(tab_id)},
+            session_id=session_id,
+            browser=browser,
+            profile_directory=profile_directory,
+            account_hint=account_hint,
+            mcp_id="roshi-server-manager-mcp",
+            timeout=timeout,
+        )
+
+    def activate_browser_tab(
+        self,
+        tab_id: int,
+        *,
+        session_id: str | None = None,
+        browser: str | None = None,
+        profile_directory: str | None = None,
+        account_hint: str | None = None,
+        focus_window: bool = True,
+        timeout: float = 10.0,
+    ) -> tuple[int, dict[str, Any]]:
+        return self.dispatch_command(
+            "tabs.activate",
+            {"tabId": int(tab_id), "focus_window": bool(focus_window)},
+            session_id=session_id,
+            browser=browser,
+            profile_directory=profile_directory,
+            account_hint=account_hint,
+            mcp_id="roshi-server-manager-mcp",
+            timeout=timeout,
+        )
+
+    def release_browser_tab(
+        self,
+        tab_id: int,
+        *,
+        session_id: str | None = None,
+        browser: str | None = None,
+        profile_directory: str | None = None,
+        account_hint: str | None = None,
+        keep_debugger: bool = False,
+        timeout: float = 10.0,
+    ) -> tuple[int, dict[str, Any]]:
+        return self.dispatch_command(
+            "indicator.clear",
+            {"tabId": int(tab_id), "keep_debugger": bool(keep_debugger)},
+            session_id=session_id,
+            browser=browser,
+            profile_directory=profile_directory,
+            account_hint=account_hint,
+            mcp_id="roshi-server-manager-mcp",
+            timeout=timeout,
+        )
+
+    def cleanup_tabs(
+        self,
+        *,
+        session_id: str | None = None,
+        browser: str | None = None,
+        profile_directory: str | None = None,
+        account_hint: str | None = None,
+        window_id: int | None = None,
+        url_prefix: str = "",
+        domain: str = "",
+        deduplicate: bool = True,
+        close_zombies: bool = False,
+        strip_hash: bool = True,
+        strip_query: bool = False,
+        preserve_pinned: bool = True,
+        preserve_active: bool = False,
+        preserve_controlled: bool = True,
+        dry_run: bool = False,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        targets = self._select_target_sessions(
+            session_id=session_id,
+            browser=browser,
+            profile_directory=profile_directory,
+            account_hint=account_hint,
+        )
+        active_targets = [s for s in targets if not s.paused and s.active_streams > 0]
+        per_profile: list[dict[str, Any]] = []
+        total_closed_tabs = 0
+        total_would_close_tabs = 0
+        total_skipped_tabs = 0
+
+        if deduplicate:
+            for sess in active_targets:
+                params: dict[str, Any] = {
+                    "strip_hash": bool(strip_hash),
+                    "strip_query": bool(strip_query),
+                    "preserve_pinned": bool(preserve_pinned),
+                    "preserve_active": bool(preserve_active),
+                    "preserve_controlled": bool(preserve_controlled),
+                    "dry_run": bool(dry_run),
+                }
+                if window_id is not None:
+                    params["windowId"] = int(window_id)
+                if url_prefix:
+                    params["url_prefix"] = str(url_prefix)
+                if domain:
+                    params["domain"] = str(domain)
+
+                code, res = self.dispatch_command(
+                    "tabs.deduplicate",
+                    params,
+                    session_id=sess.session_id,
+                    mcp_id="roshi-server-manager-mcp",
+                    timeout=timeout,
+                )
+                if code == 200 and res.get("ok"):
+                    payload = dict(res.get("result") or {})
+                elif _is_unsupported_bridge_action(res):
+                    payload = self._fallback_deduplicate_tabs(
+                        sess,
+                        window_id=window_id,
+                        url_prefix=url_prefix,
+                        domain=domain,
+                        strip_hash=strip_hash,
+                        strip_query=strip_query,
+                        preserve_pinned=preserve_pinned,
+                        preserve_active=preserve_active,
+                        preserve_controlled=preserve_controlled,
+                        dry_run=dry_run,
+                        timeout=timeout,
+                    )
+                else:
+                    per_profile.append(
+                        {
+                            "session_id": sess.session_id,
+                            "browser": sess.browser,
+                            "profile_directory": sess.profile_directory or "Default",
+                            "ok": False,
+                            "error": str(res.get("error") or "tabs.deduplicate failed"),
+                            "error_code": str(res.get("error_code") or "BRIDGE_ERROR"),
+                        }
+                    )
+                    continue
+
+                closed_cnt = int(payload.get("closed_count") or 0)
+                would_cnt = int(payload.get("would_close_count") if payload.get("would_close_count") is not None else len(payload.get("planned") or []))
+                skipped_cnt = int(payload.get("skipped_count") or 0)
+                total_closed_tabs += closed_cnt
+                total_would_close_tabs += would_cnt
+                total_skipped_tabs += skipped_cnt
+                per_profile.append(
+                    {
+                        "session_id": sess.session_id,
+                        "browser": sess.browser,
+                        "profile_directory": sess.profile_directory or "Default",
+                        "ok": True,
+                        **payload,
+                    }
+                )
+
+        zombie_res: dict[str, Any] | None = None
+        if close_zombies:
+            zombie_res = self.close_zombie_windows(
+                session_id=session_id,
+                browser=browser,
+                profile_directory=profile_directory,
+                account_hint=account_hint,
+                dry_run=dry_run,
+                timeout=timeout,
+            )
+
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "targeted_profiles": len(active_targets),
+            "deduplicated_closed_count": total_closed_tabs,
+            "deduplicated_would_close_count": total_would_close_tabs,
+            "skipped_count": total_skipped_tabs,
+            "profiles": per_profile,
+            "zombie_cleanup": zombie_res,
+        }
+
+    def _fallback_deduplicate_tabs(
+        self,
+        sess: BridgeSession,
+        *,
+        window_id: int | None,
+        url_prefix: str,
+        domain: str,
+        strip_hash: bool,
+        strip_query: bool,
+        preserve_pinned: bool,
+        preserve_active: bool,
+        preserve_controlled: bool,
+        dry_run: bool,
+        timeout: float,
+    ) -> dict[str, Any]:
+        code, res = self.dispatch_command(
+            "tabs.list",
+            {},
+            session_id=sess.session_id,
+            mcp_id="roshi-server-manager-mcp",
+            timeout=timeout,
+        )
+        if code != 200 or not res.get("ok"):
+            return {"ok": False, "error": str(res.get("error") or "tabs.list failed"), "closed_count": 0, "would_close_count": 0, "planned": []}
+
+        all_tabs = list((res.get("result") or {}).get("tabs") or [])
+        ctrl_ids = {int(t["tabId"]) for t in (sess.controlled_tabs or []) if isinstance(t, dict) and t.get("tabId")}
+        remaining_real = sum(1 for t in all_tabs if str(t.get("url") or "") != "about:blank")
+        groups: dict[str, list[dict[str, Any]]] = {}
+        pref = url_prefix.lower().strip()
+        dom = domain.lower().strip()
+
+        for t in all_tabs:
+            tid = int(t.get("id") or 0)
+            if tid <= 0:
+                continue
+            if window_id is not None and int(t.get("windowId") or 0) != int(window_id):
+                continue
+            raw_u = str(t.get("url") or "")
+            low_u = raw_u.lower()
+            if pref and not low_u.startswith(pref):
+                continue
+            if dom and dom not in low_u:
+                continue
+            canon = _canonical_dedupe_url(raw_u, strip_hash=strip_hash, strip_query=strip_query)
+            if canon:
+                groups.setdefault(canon, []).append(t)
+
+        kept_ids: list[int] = []
+        closed_ids: list[int] = []
+        planned: list[dict[str, Any]] = []
+        skipped = 0
+        dup_groups = 0
+
+        for canon, items in groups.items():
+            if len(items) < 2:
+                continue
+            dup_groups += 1
+            items.sort(
+                key=lambda t: (
+                    bool(t.get("pinned")),
+                    int(t.get("id") or 0) in ctrl_ids,
+                    bool(t.get("active")),
+                    str(t.get("status") or "") == "complete",
+                    int(t.get("id") or 0),
+                ),
+                reverse=True,
+            )
+            keeper = items[0]
+            kept_ids.append(int(keeper["id"]))
+            for dup in items[1:]:
+                did = int(dup["id"])
+                if preserve_pinned and dup.get("pinned"):
+                    skipped += 1
+                    continue
+                if preserve_active and dup.get("active"):
+                    skipped += 1
+                    continue
+                if preserve_controlled and did in ctrl_ids:
+                    skipped += 1
+                    continue
+                is_real = str(dup.get("url") or "") != "about:blank"
+                if is_real and remaining_real <= 1:
+                    skipped += 1
+                    continue
+                planned.append(
+                    {
+                        "tabId": did,
+                        "windowId": int(dup.get("windowId") or 0),
+                        "keptTabId": int(keeper["id"]),
+                        "canonicalUrl": canon,
+                        "url": str(dup.get("url") or ""),
+                        "title": str(dup.get("title") or ""),
+                    }
+                )
+                if not dry_run:
+                    self.close_browser_tab(did, session_id=sess.session_id, timeout=timeout)
+                if is_real:
+                    remaining_real -= 1
+                closed_ids.append(did)
+
+        return {
+            "dry_run": bool(dry_run),
+            "fallback_mode": "tabs.list",
+            "duplicate_groups": dup_groups,
+            "closed_count": 0 if dry_run else len(closed_ids),
+            "would_close_count": len(planned),
+            "skipped_count": skipped,
+            "closed_tab_ids": [] if dry_run else closed_ids,
+            "kept_tab_ids": kept_ids,
+            "planned": planned,
+        }
+
+    def close_zombie_windows(
+        self,
+        *,
+        session_id: str | None = None,
+        browser: str | None = None,
+        profile_directory: str | None = None,
+        account_hint: str | None = None,
+        dry_run: bool = False,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
+        snapshot = self.list_browser_windows_and_tabs(
+            session_id=session_id,
+            browser=browser,
+            profile_directory=profile_directory,
+            account_hint=account_hint,
+            include_tabs=True,
+            timeout=timeout,
+        )
+        results: list[dict[str, Any]] = []
+        closed_total = 0
+        would_close_total = 0
+        protected_last_total = 0
+
+        for prof in snapshot.get("profiles") or []:
+            if not prof.get("ok"):
+                continue
+            sid = str(prof.get("session_id") or "")
+            wins = list(prof.get("windows") or [])
+            zombies = [w for w in wins if w.get("isZombieCandidate")]
+            if not zombies:
+                results.append(
+                    {
+                        "session_id": sid,
+                        "browser": prof.get("browser"),
+                        "profile_directory": prof.get("profile_directory"),
+                        "closed_windows": [],
+                        "would_close_windows": [],
+                        "protected_windows": [],
+                    }
+                )
+                continue
+
+            # Never close ALL windows in a browser profile (protect at least 1 window).
+            non_zombie_wins = [w for w in wins if not w.get("isZombieCandidate")]
+            zombies_sorted = sorted(
+                zombies,
+                key=lambda w: (not bool(w.get("focused")), int(w.get("id") or 0)),
+                reverse=True,
+            )
+            protected_wids: list[int] = []
+            if not non_zombie_wins and zombies_sorted:
+                # Keep the most recently focused / lowest zombie window when every window is empty/home
+                zombies_by_keep = sorted(
+                    zombies,
+                    key=lambda w: (bool(w.get("focused")), -int(w.get("id") or 0)),
+                    reverse=True,
+                )
+                keep_win = zombies_by_keep[0]
+                protected_wids.append(int(keep_win["id"]))
+                protected_last_total += 1
+                close_targets = [w for w in zombies_sorted if int(w["id"]) != int(keep_win["id"])]
+            else:
+                close_targets = zombies_sorted
+
+            closed_wids: list[int] = []
+            would_wids: list[dict[str, Any]] = []
+            errors: list[dict[str, Any]] = []
+            for zw in close_targets:
+                wid = int(zw["id"])
+                tab_url = str(((zw.get("tabs") or [{}])[0] or {}).get("url") or "")
+                would_wids.append({"windowId": wid, "tabUrl": tab_url})
+                would_close_total += 1
+                if dry_run:
+                    continue
+                code, res = self.close_browser_window(
+                    wid,
+                    session_id=sid,
+                    dry_run=False,
+                    timeout=timeout,
+                )
+                rpayload = res.get("result") or {}
+                if code == 200 and rpayload.get("closed"):
+                    closed_wids.append(wid)
+                    closed_total += 1
+                elif code == 200 and rpayload.get("last_window_protected"):
+                    protected_wids.append(wid)
+                    protected_last_total += 1
+                else:
+                    errors.append({"windowId": wid, "error": res.get("error") or "close failed"})
+
+            results.append(
+                {
+                    "session_id": sid,
+                    "browser": prof.get("browser"),
+                    "profile_directory": prof.get("profile_directory"),
+                    "closed_windows": closed_wids,
+                    "would_close_windows": would_wids if dry_run else [],
+                    "protected_windows": protected_wids,
+                    "errors": errors,
+                }
+            )
+
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "closed_windows_count": closed_total,
+            "would_close_windows_count": would_close_total if dry_run else closed_total,
+            "protected_last_windows_count": protected_last_total,
+            "profiles": results,
         }

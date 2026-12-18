@@ -1342,6 +1342,285 @@ def test_twin_bridge_multi_profile_sse_guard_and_strict_no_cdp_fallback(
     )
 
 
+def test_browser_window_and_tab_hygiene_hub_http_dashboard_and_mcp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import httpx
+    from server_manager_mcp import server as mcp_server
+    from server_manager_mcp.dashboard import DASHBOARD_HTML
+    from server_manager_mcp.twin_bridge import TwinBridgeHub
+
+    monkeypatch.setenv("ROSHI_SERVERS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("ROSHI_SERVERS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("TWIN_ROSHI_HOME", str(tmp_path / "twin_home"))
+
+    cfg = _make_cfg(tmp_path)
+    cfg.ensure_dirs()
+    core = DaemonCore(cfg)
+    hub = core.twin_bridge
+    assert isinstance(hub, TwinBridgeHub)
+
+    # Register two streaming sessions + one paused session:
+    # - s1 ("Profile 1"): modern v1.0.1 supporting windows.list / windows.close / tabs.deduplicate
+    # - s2 ("Profile 2"): legacy v1.0.0 triggering tabs.list + tabs.close fallback
+    # - s3 ("Profile 3"): paused session reported safely
+    hub.register_session(
+        {
+            "session_id": "s1",
+            "extension_id": "a" * 32,
+            "browser": "chrome",
+            "version": "1.0.1",
+            "profile_directory": "Profile 1",
+            "profile_display_name": "Work Profile",
+            "controlled_tabs": [{"tabId": 102, "mcpId": "roshi-google-chat-mcp", "serviceName": "Roshi Google Chat", "mode": "watching"}],
+        }
+    )
+    hub.attach_stream("s1")
+
+    hub.register_session(
+        {
+            "session_id": "s2",
+            "extension_id": "b" * 32,
+            "browser": "chrome",
+            "version": "1.0.0",
+            "profile_directory": "Profile 2",
+            "profile_display_name": "Legacy Profile",
+        }
+    )
+    hub.attach_stream("s2")
+
+    hub.register_session(
+        {
+            "session_id": "s3",
+            "extension_id": "c" * 32,
+            "browser": "msedge",
+            "version": "1.0.1",
+            "profile_directory": "Profile 3",
+            "paused": True,
+        }
+    )
+    hub.attach_stream("s3")
+
+    dispatched_log: list[tuple[str, str, dict[str, Any]]] = []
+    closed_windows_s1: list[int] = []
+    closed_tabs_s2: list[int] = []
+
+    def _fake_dispatch(
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
+        **kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        p = dict(params or {})
+        sid = session_id or "s1"
+        dispatched_log.append((sid, action, p))
+
+        if sid == "s1":
+            if action == "windows.list":
+                wins = [
+                    {
+                        "id": 11,
+                        "focused": True,
+                        "state": "normal",
+                        "type": "normal",
+                        "tabCount": 3,
+                        "visibleTabCount": 3,
+                        "blockedTabCount": 0,
+                        "isZombieCandidate": False,
+                        "tabs": [
+                            {"id": 101, "windowId": 11, "url": "https://example.com/doc#a", "title": "Doc Pinned", "active": False, "pinned": True, "status": "complete"},
+                            {"id": 102, "windowId": 11, "url": "https://example.com/doc#b", "title": "Doc Dup", "active": True, "pinned": False, "status": "complete", "controlled": True, "controlledService": "Roshi Google Chat"},
+                            {"id": 103, "windowId": 11, "url": "https://example.com/doc#c", "title": "Doc Extra", "active": False, "pinned": False, "status": "complete"},
+                        ],
+                    },
+                    {
+                        "id": 12,
+                        "focused": False,
+                        "state": "normal",
+                        "type": "popup",
+                        "tabCount": 1,
+                        "visibleTabCount": 1,
+                        "blockedTabCount": 0,
+                        "isZombieCandidate": True,
+                        "tabs": [
+                            {"id": 104, "windowId": 12, "url": "https://roshi.servers.local/", "title": "Roshi Server Manager", "active": True, "pinned": False, "status": "complete"},
+                        ],
+                    },
+                ]
+                return 200, {"ok": True, "session_id": "s1", "result": {"windows": [w for w in wins if w["id"] not in closed_windows_s1], "blocked_tab_count": 0}}
+            if action == "tabs.deduplicate":
+                dry = bool(p.get("dry_run"))
+                return 200, {
+                    "ok": True,
+                    "session_id": "s1",
+                    "result": {
+                        "dry_run": dry,
+                        "duplicate_groups": 1,
+                        "closed_count": 0 if dry else 1,
+                        "would_close_count": 1,
+                        "skipped_count": 1,
+                        "closed_tab_ids": [] if dry else [103],
+                        "kept_tab_ids": [101],
+                        "planned": [{"tabId": 103, "windowId": 11, "keptTabId": 101}],
+                    },
+                }
+            if action == "windows.close":
+                wid = int(p["windowId"])
+                closed_windows_s1.append(wid)
+                return 200, {"ok": True, "session_id": "s1", "result": {"closed": True, "windowId": wid}}
+            if action == "tabs.activate":
+                return 200, {"ok": True, "session_id": "s1", "result": {"tab": {"id": p["tabId"], "active": True}}}
+            if action == "indicator.clear":
+                return 200, {"ok": True, "session_id": "s1", "result": {"ok": True, "released": True}}
+            if action == "tabs.close":
+                return 200, {"ok": True, "session_id": "s1", "result": {"closed": True, "tabId": p["tabId"]}}
+
+        if sid == "s2":
+            # Legacy v1.0.0 rejects windows.list, windows.close, and tabs.deduplicate -> exercises fallback path
+            if action in ("windows.list", "windows.close", "tabs.deduplicate"):
+                return 502, {"ok": False, "error": f"Unsupported TWiN's Bridge action: {action}"}
+            if action == "tabs.list":
+                # Two windows, BOTH single-tab zombies -> close_zombie_windows must preserve 1!
+                all_tabs = [
+                    {"id": 201, "windowId": 21, "url": "https://roshi.servers.local/", "title": "Zombie 1", "active": True, "status": "complete"},
+                    {"id": 202, "windowId": 22, "url": "about:blank", "title": "Blank Zombie 2", "active": True, "status": "complete"},
+                    {"id": 203, "windowId": 23, "url": "https://dup.example.org/page", "title": "Dup A", "active": True, "status": "complete"},
+                    {"id": 204, "windowId": 23, "url": "https://dup.example.org/page#frag", "title": "Dup B", "active": False, "status": "complete"},
+                ]
+                return 200, {"ok": True, "session_id": "s2", "result": {"tabs": [t for t in all_tabs if t["id"] not in closed_tabs_s2]}}
+            if action == "tabs.close":
+                tid = int(p["tabId"])
+                closed_tabs_s2.append(tid)
+                return 200, {"ok": True, "session_id": "s2", "result": {"closed": True, "tabId": tid}}
+
+        return 404, {"ok": False, "error": "Unknown test session"}
+
+    monkeypatch.setattr(hub, "dispatch_command", _fake_dispatch)
+
+    # 1. Cross-profile window listing aggregates modern + legacy fallback + paused safely
+    listed = hub.list_browser_windows_and_tabs()
+    assert listed["summary"]["connected_profiles_count"] == 2
+    assert listed["summary"]["paused_profiles_count"] == 1
+    assert listed["summary"]["total_windows"] == 5
+    assert listed["summary"]["zombie_windows"] == 3  # win 12 on s1, wins 21 & 22 on s2
+    assert listed["summary"]["duplicate_tabs"] == 3  # 2 extra on s1 + 1 extra on s2
+    p2 = next(p for p in listed["profiles"] if p["session_id"] == "s2")
+    assert p2["fallback_mode"] == "tabs.list"
+
+    # 2. HTTP endpoints & asset route via real HTTP server
+    httpd = build_http_server(core, host="127.0.0.1", port=0)
+    port = httpd.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    t.start()
+    try:
+        with httpx.Client(timeout=5.0, trust_env=False) as client:
+            r_win = client.get(f"{base}/api/v1/browser/windows")
+            assert r_win.status_code == 200
+            assert r_win.json()["summary"]["total_tabs"] == 8
+
+            # Non-loopback client blocked from tab mutation even if authorized
+            r_lan_block = client.post(
+                f"{base}/api/v1/browser/tabs/cleanup",
+                json={"dry_run": True},
+                headers={"X-Forwarded-For": "203.0.113.99"},
+            )
+            assert r_lan_block.status_code == 403
+
+            # Dry-run cleanup previews without closing on either profile
+            r_dry = client.post(f"{base}/api/v1/browser/tabs/cleanup", json={"dry_run": True, "close_zombies": True})
+            assert r_dry.status_code == 200
+            d_dry = r_dry.json()
+            assert d_dry["deduplicated_closed_count"] == 0
+            assert d_dry["deduplicated_would_close_count"] == 2  # 1 on s1 + 1 on s2 fallback
+            assert d_dry["zombie_cleanup"]["would_close_windows_count"] == 3  # 1 on s1 + 2 on s2
+            assert closed_windows_s1 == []
+            assert closed_tabs_s2 == []
+
+            # Live cleanup executes deduplicate + zombie window close while protecting last window if all zombie
+            r_exec = client.post(f"{base}/api/v1/browser/tabs/cleanup", json={"dry_run": False, "close_zombies": True})
+            assert r_exec.status_code == 200
+            d_exec = r_exec.json()
+            assert d_exec["deduplicated_closed_count"] == 2
+            assert 204 in closed_tabs_s2 or 203 in closed_tabs_s2
+            assert 12 in closed_windows_s1
+            assert d_exec["zombie_cleanup"]["closed_windows_count"] == 3
+
+            # Activate / release / close tab endpoints
+            assert client.post(f"{base}/api/v1/browser/tabs/activate", json={"session_id": "s1", "tab_id": 102}).status_code == 200
+            assert client.post(f"{base}/api/v1/browser/tabs/release", json={"session_id": "s1", "tab_id": 102}).status_code == 200
+            assert client.post(f"{base}/api/v1/browser/tabs/close", json={"session_id": "s1", "tab_id": 102}).status_code == 200
+
+            # Mokugyo loader asset endpoint serves cleanly
+            assert client.get(f"{base}/assets/mokugyo.png").status_code == 200
+
+        # 3. Verify MCP tool wrappers delegate cleanly to Daemon endpoints with dry_run=True default
+        fake_client = type(
+            "_FakeMCPClient",
+            (),
+            {
+                "get": lambda self, path, params=None, timeout=15.0: json.loads(
+                    httpx.get(f"{base}{path}", params=params, timeout=5.0, trust_env=False).text
+                ),
+                "post": lambda self, path, payload=None, timeout=20.0: json.loads(
+                    httpx.post(f"{base}{path}", json=payload or {}, timeout=5.0, trust_env=False).text
+                ),
+            },
+        )()
+        monkeypatch.setattr(mcp_server, "_client", lambda: fake_client)
+
+        win_tool = json.loads(mcp_server.list_browser_windows())
+        assert win_tool["ok"] is True
+        clean_tool = json.loads(mcp_server.cleanup_tabs(dry_run=True))
+        assert clean_tool["dry_run"] is True
+        zomb_tool = json.loads(mcp_server.close_zombie_windows(dry_run=True))
+        assert zomb_tool["dry_run"] is True
+        bridge_win_tool = json.loads(mcp_server.manage_twin_bridge(action="windows"))
+        assert bridge_win_tool["ok"] is True
+    finally:
+        core.stop_monitor()
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 4. Last-window zombie guard when ALL open windows are zombies
+    s_only_zombies = TwinBridgeHub(daemon_port=8790)
+    s_only_zombies.register_session({"session_id": "sz", "extension_id": "d" * 32, "browser": "chrome", "profile_directory": "Profile 9"})
+    s_only_zombies.attach_stream("sz")
+    z_closed: list[int] = []
+
+    def _zombie_dispatch(action: str, params: dict[str, Any] | None = None, **_: Any) -> tuple[int, dict[str, Any]]:
+        if action == "windows.list":
+            return 200, {
+                "ok": True,
+                "result": {
+                    "windows": [
+                        {"id": 1, "focused": True, "tabCount": 1, "visibleTabCount": 1, "blockedTabCount": 0, "isZombieCandidate": True, "tabs": [{"id": 1, "windowId": 1, "url": "https://roshi.servers.local/"}]},
+                        {"id": 2, "focused": False, "tabCount": 1, "visibleTabCount": 1, "blockedTabCount": 0, "isZombieCandidate": True, "tabs": [{"id": 2, "windowId": 2, "url": "about:blank"}]},
+                    ]
+                },
+            }
+        if action == "windows.close":
+            wid = int((params or {})["windowId"])
+            z_closed.append(wid)
+            return 200, {"ok": True, "result": {"closed": True, "windowId": wid}}
+        return 400, {"ok": False, "error": "unexpected"}
+
+    monkeypatch.setattr(s_only_zombies, "dispatch_command", _zombie_dispatch)
+    z_res = s_only_zombies.close_zombie_windows(dry_run=False)
+    assert z_res["closed_windows_count"] == 1
+    assert z_res["protected_last_windows_count"] == 1
+    assert z_closed == [2]  # Preserves focused Window 1!
+
+    # 5. Dashboard HTML exposes the new Browser Windows & Tabs panel and valid JS
+    assert "tab-browser" in DASHBOARD_HTML
+    assert "panel-browser" in DASHBOARD_HTML
+    assert "/api/v1/browser/windows" in DASHBOARD_HTML
+    assert "/api/v1/browser/tabs/cleanup" in DASHBOARD_HTML
+    assert "/api/v1/browser/windows/close-zombies" in DASHBOARD_HTML
+
+
+
 
 
 
