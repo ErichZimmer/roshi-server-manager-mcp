@@ -266,7 +266,12 @@ def ensure_native_messaging_registered(
     bin_dir = shared_dir / "bin"
     manifests_dir = shared_dir / "native_messaging"
     host_script = Path(__file__).resolve().parent / "twin_bridge_host.py"
-    py_exe = sys.executable
+    py_path = Path(sys.executable)
+    if sys.platform == "win32" and py_path.name.lower() not in ("python.exe", "pythonw.exe"):
+        candidate = py_path.parent / "python.exe"
+        if candidate.exists():
+            py_path = candidate
+    py_exe = str(py_path)
 
     launcher_path = bin_dir / ("twin-bridge-host.bat" if sys.platform == "win32" else "twin-bridge-host")
     chromium_manifest = {

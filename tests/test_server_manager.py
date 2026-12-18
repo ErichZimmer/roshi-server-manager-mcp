@@ -1620,6 +1620,106 @@ def test_browser_window_and_tab_hygiene_hub_http_dashboard_and_mcp(
     assert "/api/v1/browser/windows/close-zombies" in DASHBOARD_HTML
 
 
+def test_twin_bridge_host_compacts_tabs_adopts_sid_and_windows_launcher_uses_python_exe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys as _sys
+    from server_manager_mcp import twin_bridge as tb
+    from server_manager_mcp.twin_bridge_host import BridgeHostRunner, _compact_controlled_tabs
+
+    # 1. _compact_controlled_tabs strips bulky indicatorConfig / logoDataUri payloads
+    bloated = [
+        {
+            "tabId": 7,
+            "mcpId": "roshi-google-chat-mcp",
+            "serviceName": "Google Chat",
+            "statusText": "Connected",
+            "mode": "watching",
+            "url": "https://chat.google.com/",
+            "title": "Chat",
+            "indicatorConfig": {"logoDataUri": "data:image/png;base64," + "X" * 500_000},
+        }
+    ]
+    compacted = _compact_controlled_tabs(bloated)
+    assert len(compacted) == 1
+    assert "indicatorConfig" not in compacted[0]
+    assert compacted[0]["tabId"] == 7
+
+    # 2. hello & reply adopt returned session_id and strip bulky controlled_tabs
+    posted: list[tuple[str, dict[str, Any]]] = []
+    sent_ext: list[dict[str, Any]] = []
+    runner = BridgeHostRunner()
+    monkeypatch.setattr(runner, "_ensure_sse_thread", lambda: None)
+    monkeypatch.setattr(runner, "_send_to_extension", lambda p: sent_ext.append(p))
+
+    def fake_post(path: str, body: dict[str, Any], timeout: float = 4.0, **_: Any) -> dict[str, Any]:
+        posted.append((path, body))
+        if path == "/api/v1/twin-bridge/register":
+            return {"ok": True, "session_id": "adopted-sid-123"}
+        return {"ok": True}
+
+    monkeypatch.setattr(runner, "_post_json", fake_post)
+    runner._handle_inbound_from_extension(
+        {
+            "type": "hello",
+            "session_id": "",
+            "extension_id": "eldpjgaepaanleenodeodnkkngjjocbc",
+            "controlled_tabs": bloated,
+        }
+    )
+    assert runner._session_id == "adopted-sid-123"
+    assert runner._hello_payload["session_id"] == "adopted-sid-123"
+    assert "indicatorConfig" not in posted[0][1]["controlled_tabs"][0]
+
+    runner._handle_inbound_from_extension(
+        {
+            "type": "reply",
+            "request_id": "req-1",
+            "ok": True,
+            "result": {"controlled_tabs": bloated},
+        }
+    )
+    assert posted[-1][0] == "/api/v1/twin-bridge/reply"
+    assert posted[-1][1]["session_id"] == "adopted-sid-123"
+    assert "indicatorConfig" not in posted[-1][1]["result"]["controlled_tabs"][0]
+
+    # 3. Windows native-host launcher resolves python.exe instead of console entrypoint .exe
+    import types as _types
+
+    fake_scripts = tmp_path / "Scripts"
+    fake_scripts.mkdir()
+    fake_entry = fake_scripts / "roshi-server-manager-mcp.exe"
+    fake_py = fake_scripts / "python.exe"
+    fake_entry.write_bytes(b"")
+    fake_py.write_bytes(b"")
+
+    class _DummyKey:
+        def __enter__(self) -> "_DummyKey":
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            return None
+
+    fake_winreg = _types.SimpleNamespace(
+        HKEY_CURRENT_USER=object(),
+        REG_SZ=1,
+        CreateKey=lambda root, sub: _DummyKey(),
+        SetValueEx=lambda key, name, res, typ, val: None,
+    )
+    monkeypatch.setitem(_sys.modules, "winreg", fake_winreg)
+    monkeypatch.setattr(_sys, "platform", "win32")
+    monkeypatch.setattr(_sys, "executable", str(fake_entry))
+    monkeypatch.setenv("TWIN_ROSHI_HOME", str(tmp_path / "home"))
+    res = tb.ensure_native_messaging_registered(
+        dry_run=False,
+        extra_extension_ids=["eldpjgaepaanleenodeodnkkngjjocbc"],
+    )
+    bat_text = Path(res["launcher_path"]).read_text(encoding="utf-8")
+    assert str(fake_py) in bat_text
+    assert "roshi-server-manager-mcp.exe" not in bat_text
+
+
+
 
 
 

@@ -200,6 +200,13 @@ def classify_browser(parent_exe: str, browser_hint: str = "", user_agent: str = 
     return "chrome"
 
 
+def _compact_controlled_tabs(tabs: Any) -> Any:
+    if not isinstance(tabs, list):
+        return tabs
+    keep_keys = ("tabId", "mcpId", "serviceName", "statusText", "mode", "url", "title", "openedByBridge", "updatedAt")
+    return [{k: item[k] for k in keep_keys if k in item} for item in tabs if isinstance(item, dict)]
+
+
 class BridgeHostRunner:
     """Bidirectional Native Messaging <-> Server Manager loopback SSE relay."""
 
@@ -324,8 +331,14 @@ class BridgeHostRunner:
             except Exception as exc:
                 _log_line(f"SSE reconnect after error: {exc}")
                 # Re-register in case Server Manager restarted while browser stayed open
-                if self._hello_payload:
-                    self._post_json("/api/v1/twin-bridge/register", self._hello_payload, timeout=2.0)
+                reg_payload = dict(self._hello_payload or {})
+                if self._session_id:
+                    reg_payload["session_id"] = self._session_id
+                if reg_payload:
+                    reg = self._post_json("/api/v1/twin-bridge/register", reg_payload, timeout=2.0)
+                    if isinstance(reg, dict) and reg.get("session_id"):
+                        self._session_id = str(reg["session_id"])
+                        self._hello_payload["session_id"] = self._session_id
                 self._stop_event.wait(0.8)
 
     def _handle_sse_event(self, event_name: str, data_str: str, *, source_base_url: str = "") -> None:
@@ -364,11 +377,16 @@ class BridgeHostRunner:
                 str(msg.get("user_agent") or ""),
             )
             enriched = dict(msg)
+            if "controlled_tabs" in enriched:
+                enriched["controlled_tabs"] = _compact_controlled_tabs(enriched.get("controlled_tabs"))
             enriched["browser"] = self._browser
             enriched["host_pid"] = os.getpid()
             self._hello_payload = enriched
 
             reg = self._post_json("/api/v1/twin-bridge/register", enriched, timeout=3.0)
+            if isinstance(reg, dict) and reg.get("session_id"):
+                self._session_id = str(reg["session_id"])
+                self._hello_payload["session_id"] = self._session_id
             welcome: dict[str, Any] = {
                 "type": "welcome",
                 "browser": self._browser,
@@ -383,8 +401,16 @@ class BridgeHostRunner:
 
         if mtype == "state_update":
             enriched = dict(msg)
+            if "controlled_tabs" in enriched:
+                enriched["controlled_tabs"] = _compact_controlled_tabs(enriched.get("controlled_tabs"))
             enriched["browser"] = self._browser or classify_browser(self._parent_exe, str(msg.get("browser_hint") or ""))
-            self._hello_payload.update(enriched)
+            if not enriched.get("session_id") and self._session_id:
+                enriched["session_id"] = self._session_id
+            for k, v in enriched.items():
+                if v not in ("", None) or k not in self._hello_payload:
+                    self._hello_payload[k] = v
+            if self._session_id:
+                self._hello_payload["session_id"] = self._session_id
             self._post_json("/api/v1/twin-bridge/heartbeat", enriched, timeout=3.0)
             self._ensure_sse_thread()
             return
@@ -393,13 +419,17 @@ class BridgeHostRunner:
             req_id = str(msg.get("request_id") or "")
             with self._origin_lock:
                 origin_base = self._request_origin.pop(req_id, None)
+            result_val = msg.get("result")
+            if isinstance(result_val, dict) and "controlled_tabs" in result_val:
+                result_val = dict(result_val)
+                result_val["controlled_tabs"] = _compact_controlled_tabs(result_val.get("controlled_tabs"))
             self._post_json(
                 "/api/v1/twin-bridge/reply",
                 {
                     "session_id": self._session_id,
                     "request_id": req_id,
                     "ok": bool(msg.get("ok", True)),
-                    "result": msg.get("result"),
+                    "result": result_val,
                     "error": msg.get("error"),
                     "error_code": msg.get("error_code"),
                 },
